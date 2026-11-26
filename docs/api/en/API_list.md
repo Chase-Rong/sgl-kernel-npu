@@ -5,6 +5,7 @@
 | [fast_gelu](operators/activation/fast_gelu.md) | `ops-nn`, `torch_native` |
 | [geglu](operators/activation/geglu.md) | `ops-nn`, `torch_native` |
 | [swiglu](operators/activation/swiglu.md) | `ops-nn`, `torch_native` |
+| [hisparse_fused_attention_three_stage](operators/attention/external_plan.md) | `ascendc` |
 | [attention_update](operators/attention/attention_update.md) | `ops-transformer`, `torch_native` |
 | [flash_attention_qlens](operators/attention/flash_attention_qlens.md) | `ascend-transformer-boost`, `torch_native` |
 | [fused_infer_attention_score](operators/attention/fused_infer_attention_score.md) | `ops-transformer`, `torch_native` |

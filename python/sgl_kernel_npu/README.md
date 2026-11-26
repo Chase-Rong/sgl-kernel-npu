@@ -1,5 +1,7 @@
 # SGLang Kernels NPU
 
+The CANN 9.3 Ascend950DT_9582 wheel can include the external planner and V4 attention operators with host KV offload with `--with-hisparse`. See the [HiSparse build and API guide](../../docs/api/en/operators/attention/external_plan.md).
+
 ## REFACTOR builds
 
 The repository-root `setup.py` builds the new `sgl-kernel-npu` package. It includes

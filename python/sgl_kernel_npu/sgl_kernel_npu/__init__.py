@@ -30,6 +30,13 @@ if (pathlib.Path(__file__).parent / "_cann").is_dir():
         if not (_vendor / "op_api/lib/libcust_opapi.so").is_file():
             raise RuntimeError("Missing bundled third-party vendor: " + str(_vendor))
         _vendors.append(str(_vendor))
+    if _manifest.get("hisparse") and not os.environ.get("SGLANG_NPU_FSA_EXTENSION"):
+        _hisparse_vendor = _cann_vendor.parent / "sgl_fsa_overlap"
+        if not (_hisparse_vendor / "op_api/lib/libcust_opapi.so").is_file():
+            raise RuntimeError(
+                f"Missing HiSparse attention vendor at {_hisparse_vendor}"
+            )
+        _vendors.insert(0, str(_hisparse_vendor))
     _opp_paths = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
     os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
         list(dict.fromkeys(_vendors + [path for path in _opp_paths if path]))

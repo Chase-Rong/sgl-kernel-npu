@@ -6,6 +6,7 @@ from .attention_sinks_prefill import attention_sinks_prefill
 from .attention_update import attention_update
 from .compressor import compressor
 from .compressor_v2 import compressor_v2
+from .external_plan import hisparse_fused_attention_three_stage
 from .fia_prep import fia_prep
 from .flash_decode_bnsd_with_gqa_share_sparse import (
     flash_decode_bnsd_with_gqa_share_sparse,
@@ -81,6 +82,7 @@ __all__ = [
     "get_mixed_quant_sparse_flash_mla_metadata_size",
     "get_sparse_flash_mla_metadata_size",
     "gqa_share_sparse_decode",
+    "hisparse_fused_attention_three_stage",
     "kv_quant_sparse_attn_sharedkv",
     "kv_quant_sparse_attn_sharedkv_metadata_host",
     "kv_quant_sparse_flash_attention",

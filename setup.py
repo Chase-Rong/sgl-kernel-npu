@@ -36,6 +36,11 @@ def arguments(argv=None):
     parser.add_argument(
         "-j", "--jobs", type=int, default=16, help="parallel compilation jobs"
     )
+    parser.add_argument(
+        "--with-hisparse",
+        action="store_true",
+        help="include Ascend950DT_9582 HiSparse operators in a CANN 9.3 wheel",
+    )
     third_party = parser.add_mutually_exclusive_group()
     third_party.add_argument(
         "--third-party",
@@ -49,7 +54,7 @@ def arguments(argv=None):
     parser.add_argument(
         "--plan",
         action="store_true",
-        help="print third-party build commands without building",
+        help="print the third-party and requested HiSparse build plan",
     )
     parser.add_argument(
         "--cann-version",
@@ -61,6 +66,10 @@ def arguments(argv=None):
         help="remove this build's intermediates; used alone, clean and exit",
     )
     args = parser.parse_args(argv)
+    if args.with_hisparse and (args.arch_version != "3510" or args.artifact != "wheel"):
+        parser.error(
+            "--with-hisparse requires --arch-version 3510 and --artifact wheel"
+        )
     if args.cann_version and not args.plan:
         parser.error("--cann-version is only available with --plan")
     if not args.arch_version and argv != ["--make-clean"]:
@@ -87,7 +96,7 @@ def main(argv=None):
     if (PROJECT_ROOT / "build").is_symlink():
         raise RuntimeError("Refusing a symlinked build root")
     if args.make_clean:
-        for name in ("cann", "torch", "wheel"):
+        for name in ("cann", "torch", "wheel", "hisparse"):
             _remove_tree(PROJECT_ROOT / "build" / name)
         if not args.arch_version:
             print("sgl-kernel-npu intermediates removed")
@@ -110,6 +119,10 @@ def main(argv=None):
     if args.plan:
         import json
 
+        if args.with_hisparse:
+            from build_tools.hisparse import BUILD
+
+            plan.append({"hisparse": BUILD})
         print(json.dumps(plan, indent=2))
         return
     dependencies = build_dependencies(plan) if plan else []
@@ -136,6 +149,12 @@ def main(argv=None):
         package = build_torch(
             native_build, args.arch_version, jobs=args.jobs, dependencies=dependencies
         )
+        if args.with_hisparse:
+            from build_tools.hisparse import build_hisparse
+
+            build_hisparse(
+                package, native_build.directory.parent / "hisparse", args.jobs
+            )
         wheel = build_wheel(package)
         destination = output / wheel.name
         shutil.copy2(wheel, destination)

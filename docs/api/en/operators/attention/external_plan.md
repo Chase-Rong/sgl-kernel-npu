@@ -1,0 +1,41 @@
+# HiSparse external planner and V4 attention
+
+HiSparse stores paged KV in registered host memory and keeps a smaller resident cache on the NPU. The external planner builds per-request token selections and holds a resident lease across V4 attention.
+
+## Installation
+
+Source CANN 9.3 on Ascend950DT_9582 Linux and install matching PyTorch, torch_npu and Ascend driver headers and libraries. The wheel builds V4 from the operator sources and sparse attention headers in this repository.
+
+```bash
+python setup.py --arch-version 3510 --artifact wheel --without-third-party --with-hisparse
+python -m pip install --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
+```
+
+Import the package before NPU initialization to register the bundled V4 vendor. For a standalone build, set `SGLANG_NPU_FSA_EXTENSION` to the DSO and `ASCEND_CUSTOM_OPP_PATH` to its matching V4 vendor before starting Python. The compute operators and host KV registrations load together. Use `sgl_kernel_npu.hisparse.load_host()` for SysV and MemFabric mappings and host transfers.
+
+## External planner and V4 attention
+
+`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` runs a metadata planner and the V4 attention consumer on the current stream. Query and result are contiguous BF16 or FP16 TND tensors shaped `[rows, heads, 512]` with 16 or 32 local heads and zero RoPE width. KV uses 128-token pages. TopK is at most 2051, with up to six query routes per request. Both the resident capacity and the union width must cover `routes * TopK`.
+
+The caller supplies planner inputs and outputs, request and layer state, lease and adapter buffers, the host tensor and its registered device address, the NPU resident tensor, the block table and a contiguous 64-byte-aligned NPU byte workspace. The call returns the attention tensor and updates the buffers declared mutable in the Torch schema. The runtime checks each tensor's shape, dtype and aliasing before enqueue. Keep payloads, buffers and registrations live until stream work and graph replays finish. With an asynchronous current-token writeback, pass its readiness event as the last argument. The default event value of zero uses stream ordering.
+
+```python
+from sgl_kernel_npu.hisparse import load_fsa
+
+fsa = load_fsa()
+workspace_bytes = fsa.shared_workspace_bytes()
+print(fsa.hisparse_fused_attention_three_stage.default._schema)
+```
+
+The metadata helpers in `sgl_kernel_npu.hisparse` expose the graph-buffer operations used by the serving runtime. In particular, `hicache_page_table.fill_host_page_table` accepts `pages_per_allocation`. Use 4 for 512-token allocations addressed as 128-token attention pages, or 1 for matching page sizes. Invalid pages and unmapped allocations produce zero.
+
+## Validation on the target NPU
+
+The graph tests cover 16 and 32 local heads. Each replay includes metadata planning and V4 attention. They compare cold decode, all-hit replay and a replay with 512 new misses against FP32 attention over the registered host KV. They also check the resident locations and payloads. The fixture passes the same device ID to ACL and the driver.
+
+```bash
+python -m pytest -q tests/python/operators/attention/test_hisparse_{host,external_plan}.py --npu-device 0
+python -m pytest -q tests/python/operators/attention/test_hisparse_external_plan.py \
+  -k 'v4_attention' --npu-device 0 --enable-perf=true \
+  --prof-dir ./profilings/external_plan --csv-path ./external_plan.csv
+```
