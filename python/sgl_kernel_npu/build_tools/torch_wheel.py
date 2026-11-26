@@ -160,6 +160,8 @@ def wheel_build_tag(manifest):
             :10
         ]
     )
+    if manifest.get("hisparse"):
+        parts.extend(["hisparse", manifest["hisparse"]["backend"]])
     if manifest.get("third_party"):
         parts.extend(
             [

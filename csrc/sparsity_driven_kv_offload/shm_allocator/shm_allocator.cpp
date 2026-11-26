@@ -41,6 +41,7 @@ struct ShmEntry {
     ShmAllocatorMode mode = SHM_ALLOCATOR_MODE_PCIE_TH_DEV;
     bool owns_host_memory = false;
     bool is_registered = false;
+    uint64_t references = 1;
 };
 
 std::mutex g_mu;
@@ -142,7 +143,7 @@ int AllocHostMemory(uint64_t size, void **host_ptr, int *shm_id)
 
     std::memset(ptr, 0, size);
     *host_ptr = ptr;
-    *shm_id = -1;
+    *shm_id = id;
     return 0;
 }
 
@@ -154,9 +155,6 @@ void FreeHostMemory(const ShmEntry &entry)
     if (entry.host_ptr != nullptr) {
         (void)shmdt(entry.host_ptr);
     }
-    if (entry.shm_id >= 0) {
-        (void)shmctl(entry.shm_id, IPC_RMID, nullptr);
-    }
 }
 
 int RegisterHostPtrLocked(const char *name, int device_id, void *host_ptr, uint64_t size, int capacity,
@@ -164,12 +162,13 @@ int RegisterHostPtrLocked(const char *name, int device_id, void *host_ptr, uint6
 {
     auto it = g_entries.find(name);
     if (it != g_entries.end()) {
+        if (it->second.host_ptr != host_ptr || it->second.size != size ||
+            (it->second.is_registered && it->second.device_id != device_id)) {
+            return -5;
+        }
         if (it->second.is_registered) {
             *out_dev_ptr = reinterpret_cast<uint64_t>(it->second.dev_ptr);
             return 0;
-        }
-        if (it->second.host_ptr != host_ptr) {
-            return -5;
         }
     }
 
@@ -225,7 +224,7 @@ void shm_set_mode(ShmAllocatorMode mode)
 
 int shm_create_and_register(const char *name, int device_id, uint64_t size, int capacity, uint64_t *out_dev_ptr)
 {
-    if (name == nullptr || out_dev_ptr == nullptr || size == 0) {
+    if (name == nullptr || out_dev_ptr == nullptr || size == 0 || device_id < 0) {
         return -1;
     }
 
@@ -237,6 +236,10 @@ int shm_create_and_register(const char *name, int device_id, uint64_t size, int 
             return -6;
         }
         if (existing->second.is_registered) {
+            if (existing->second.device_id != device_id) {
+                return -5;
+            }
+            ++existing->second.references;
             *out_dev_ptr = reinterpret_cast<uint64_t>(existing->second.dev_ptr);
             return 0;
         }
@@ -283,6 +286,9 @@ int shm_create(const char *name, uint64_t size, void **out_host_ptr)
 
     auto existing = g_entries.find(name);
     if (existing != g_entries.end()) {
+        if (existing->second.size != size) {
+            return -6;
+        }
         *out_host_ptr = existing->second.host_ptr;
         return 0;
     }
@@ -331,6 +337,22 @@ void *shm_get_host_ptr(const char *name)
     return it->second.host_ptr;
 }
 
+int shm_validate_mapping(const void *host_ptr, uint64_t dev_ptr, uint64_t size, int device_id)
+{
+    if (host_ptr == nullptr || dev_ptr == 0 || size == 0) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto &allocation : g_entries) {
+        const auto &entry = allocation.second;
+        if (entry.is_registered && entry.device_id == device_id && entry.host_ptr == host_ptr &&
+            reinterpret_cast<uintptr_t>(entry.dev_ptr) == dev_ptr && size <= entry.size) {
+            return 0;
+        }
+    }
+    return -2;
+}
+
 int shm_free_by_name(const char *name, int device_id)
 {
     if (name == nullptr) {
@@ -341,6 +363,13 @@ int shm_free_by_name(const char *name, int device_id)
     auto it = g_entries.find(name);
     if (it == g_entries.end()) {
         return -2;
+    }
+    if (it->second.is_registered && it->second.device_id != device_id) {
+        return -5;
+    }
+    if (it->second.references > 1) {
+        --it->second.references;
+        return 0;
     }
     if (it->second.is_registered &&
         halHostUnregister(it->second.host_ptr, static_cast<UINT32>(device_id)) != DRV_ERROR_NONE) {
@@ -354,14 +383,78 @@ int shm_free_by_name(const char *name, int device_id)
 int shm_free_all(int device_id)
 {
     std::lock_guard<std::mutex> lock(g_mu);
-    for (auto &kv : g_entries) {
-        if (kv.second.is_registered) {
-            (void)halHostUnregister(kv.second.host_ptr, static_cast<UINT32>(device_id));
+    for (auto entry = g_entries.begin(); entry != g_entries.end();) {
+        if (entry->second.is_registered && entry->second.device_id != device_id) {
+            ++entry;
+            continue;
         }
-        FreeHostMemory(kv.second);
+        if (entry->second.is_registered &&
+            halHostUnregister(entry->second.host_ptr, static_cast<UINT32>(device_id)) != DRV_ERROR_NONE) {
+            return -3;
+        }
+        FreeHostMemory(entry->second);
+        entry = g_entries.erase(entry);
     }
-    g_entries.clear();
     g_acl_initialized_devices.erase(device_id);
+    return 0;
+}
+
+int shm_export(const char *name, int device_id, int64_t *out_id, int64_t *out_size, int64_t *out_creator,
+               int64_t *out_created)
+{
+    if (name == nullptr || out_id == nullptr || out_size == nullptr || out_creator == nullptr ||
+        out_created == nullptr) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto entry = g_entries.find(name);
+    if (entry == g_entries.end() || !entry->second.is_registered || entry->second.shm_id < 0 ||
+        entry->second.device_id != device_id) {
+        return -2;
+    }
+    struct shmid_ds metadata {};
+    if (shmctl(entry->second.shm_id, IPC_STAT, &metadata) != 0) {
+        return -3;
+    }
+    *out_id = entry->second.shm_id;
+    *out_size = entry->second.size;
+    *out_creator = metadata.shm_cpid;
+    *out_created = metadata.shm_ctime;
+    return 0;
+}
+
+int shm_attach_and_register(const char *name, int device_id, int shm_id, uint64_t size, int64_t creator,
+                            int64_t created, uint64_t *out_dev_ptr)
+{
+    if (name == nullptr || device_id < 0 || shm_id < 0 || size == 0 || out_dev_ptr == nullptr) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_mu);
+    struct shmid_ds metadata {};
+    if (shmctl(shm_id, IPC_STAT, &metadata) != 0 || metadata.shm_segsz != size || metadata.shm_cpid != creator ||
+        metadata.shm_ctime != created) {
+        return -6;
+    }
+    auto existing = g_entries.find(name);
+    if (existing != g_entries.end()) {
+        if (!existing->second.is_registered || existing->second.shm_id != shm_id || existing->second.size != size ||
+            existing->second.device_id != device_id) {
+            return -5;
+        }
+        ++existing->second.references;
+        *out_dev_ptr = reinterpret_cast<uint64_t>(existing->second.dev_ptr);
+        return 0;
+    }
+    void *host_ptr = shmat(shm_id, nullptr, 0);
+    if (host_ptr == reinterpret_cast<void *>(-1)) {
+        return -2;
+    }
+    int ret = RegisterHostPtrLocked(name, device_id, host_ptr, size, 1, true, out_dev_ptr);
+    if (ret != 0) {
+        (void)shmdt(host_ptr);
+        return ret;
+    }
+    g_entries.at(name).shm_id = shm_id;
     return 0;
 }
 

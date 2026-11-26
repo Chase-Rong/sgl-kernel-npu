@@ -27,8 +27,13 @@ int shm_create(const char *name, uint64_t size, void **out_host_ptr);
 int shm_create_and_register(const char *name, int device_id, uint64_t size, int capacity, uint64_t *out_dev_ptr);
 int shm_register(const char *name, int device_id, void *host_ptr, uint64_t size, uint64_t *out_dev_ptr);
 void *shm_get_host_ptr(const char *name);
+int shm_validate_mapping(const void *host_ptr, uint64_t dev_ptr, uint64_t size, int device_id);
 int shm_free_all(int device_id);
 int shm_free_by_name(const char *name, int device_id);
+int shm_export(const char *name, int device_id, int64_t *out_id, int64_t *out_size, int64_t *out_creator,
+               int64_t *out_created);
+int shm_attach_and_register(const char *name, int device_id, int shm_id, uint64_t size, int64_t creator,
+                            int64_t created, uint64_t *out_dev_ptr);
 void shm_set_mode(ShmAllocatorMode mode);
 
 #ifdef __cplusplus
