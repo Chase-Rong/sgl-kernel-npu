@@ -1,5 +1,6 @@
 #include "shared_execution_adapter.h"
 #include "configured_resident.h"
+#include "fsa_platform.h"
 
 #include <ATen/DeviceGuard.h>
 #include <acl/acl_rt.h>
@@ -25,7 +26,8 @@ void CheckInput(const at::Tensor &reference, int64_t abi)
                     reference.is_contiguous(),
                 "HiSparse shared adapter requires ABI1 NPU tensors");
     const char *soc = aclrtGetSocName();
-    TORCH_CHECK(soc != nullptr && std::strncmp(soc, "Ascend950", 9) == 0, "HiSparse shared adapter requires Ascend950");
+    TORCH_CHECK(FsaPlatform::Supports(FsaPlatform::Resolve(soc)), "HiSparse shared adapter build does not support SoC ",
+                soc ? soc : "<null>");
 }
 
 bool Overlaps(const at::Tensor &first, const at::Tensor &second)

@@ -41,6 +41,9 @@ static at::Tensor FusedSparseAttentionOverlapImpl(
                     (query.scalar_type() == at::kBFloat16 || query.scalar_type() == at::kHalf) && query.dim() == 3 &&
                     query.size(0) > 0 && (query.size(1) == 16 || query.size(1) == 32) && query.size(2) == 512,
                 "fused_sparse_attention_overlap supports BF16/FP16 TND H16 or H32 NoPE512 RoPE0 only");
+#if defined(FSA_TARGET_A3)
+    TORCH_CHECK(query.scalar_type() == at::kBFloat16, "A3 V4 sparse attention requires BF16");
+#endif
     TORCH_CHECK(c10_npu::getCurrentNPUStream().device_index() == query.device().index(),
                 "fused_sparse_attention_overlap current stream device differs from query");
     TORCH_CHECK(

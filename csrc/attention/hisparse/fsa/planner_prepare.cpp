@@ -1,6 +1,7 @@
 #include "planner_prepare.h"
 #include "configured_planner.h"
 #include "planner_fused_contract.h"
+#include "fsa_platform.h"
 #include <ATen/DeviceGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
@@ -186,15 +187,12 @@ void CheckFusedInputs(at::TensorList i, at::TensorList o, at::TensorList context
                 "fused Planner raw selection/extra output alias");
 }
 
-uint32_t FusedPlannerCores(int64_t batches)
+uint32_t FusedPlannerCores(FsaPlatform::Architecture architecture, const char *soc, int64_t batches, int64_t rows)
 {
-    const char *soc = aclrtGetSocName();
-    TORCH_CHECK(soc && std::strcmp(soc, "Ascend950DT_9582") == 0, "fused Planner requires Ascend950DT_9582");
     auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance(soc);
-    TORCH_CHECK(platform && platform->GetSocVersion() == platform_ascendc::SocVersion::ASCEND950 &&
-                    platform->GetCoreNumAic() > 0,
-                "fused Planner requires a valid mixed-core platform");
-    return static_cast<uint32_t>(std::min<int64_t>({8, (batches + 1) / 2, platform->GetCoreNumAic()}));
+    TORCH_CHECK(platform && platform->GetCoreNumAic() > 0, "fused Planner requires a valid mixed-core platform");
+    const int64_t work = architecture == FsaPlatform::Architecture::A3 ? rows : batches;
+    return static_cast<uint32_t>(std::min<int64_t>({8, (work + 1) / 2, platform->GetCoreNumAic()}));
 }
 }  // namespace
 namespace {
@@ -224,6 +222,12 @@ void PlannerPrepareCommon(at::TensorList i, at::TensorList o, at::TensorList con
                     W >= std::max<int64_t>(16, R * K) && W <= 16384 && !(W & (W - 1)) && Q > 1 && Q <= 32767 && S > K &&
                     S % 8 == 0 && T <= 6144 && T <= INT32_MAX / K && hostTokens > 0 && hostTokens < INT64_MAX,
                 "external_plan_prepare unsupported geometry (C/W<=16384, routes<=6)");
+    const char *soc = aclrtGetSocName();
+    const auto architecture = FsaPlatform::Resolve(soc);
+    TORCH_CHECK(FsaPlatform::Supports(architecture), "external_plan Planner build does not support SoC ",
+                soc ? soc : "<null>");
+    TORCH_CHECK(architecture != FsaPlatform::Architecture::A3 || FsaPlatform::A3PlannerScratchFits(W, C, K),
+                "A3 Planner geometry exceeds 192 KiB UB");
     Check(keys, keys, at::kLong, {T, K}, "keys");
     Check(i[1], keys, at::kInt, {B}, "query ends");
     Check(i[2], keys, at::kLong, {B}, "request slots");
@@ -431,7 +435,7 @@ void PlannerPrepareCommon(at::TensorList i, at::TensorList o, at::TensorList con
     const int64_t sourceColumnStride = fused ? metadata[0].stride(1) : 0;
     const int64_t queryLengthStride = fused && raw->query_lengths.defined() ? raw->query_lengths.stride(0) : 0;
     const uint32_t shortSequenceThreshold = fused ? raw->short_sequence_threshold : 0;
-    uint32_t cores = fused ? FusedPlannerCores(B) : std::min<int64_t>(8, (B + 1) / 2);
+    uint32_t cores = fused ? FusedPlannerCores(architecture, soc, B, T) : std::min<int64_t>(8, (B + 1) / 2);
     auto launch = [=]() -> int {
         int32_t *submitted = submissionToken.defined() ? submissionToken.data_ptr<int32_t>() : nullptr;
         auto dispatch = [&](auto configured, auto... topology) {

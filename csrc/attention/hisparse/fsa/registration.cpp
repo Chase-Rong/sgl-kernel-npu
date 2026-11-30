@@ -6,8 +6,14 @@
 #include "resident_lifecycle.h"
 #include "shared_execution_adapter.h"
 
+namespace {
+void LegacyOrderedResidentReplay() {}
+}
+
 TORCH_LIBRARY(sgl_fsa, module)
 {
+    module.def("ordered_resident_replay_begin() -> ()", TORCH_FN(LegacyOrderedResidentReplay));
+    module.def("ordered_resident_replay_end() -> ()", TORCH_FN(LegacyOrderedResidentReplay));
     module.def(
         "external_plan_prepare(Tensor(a!)[] inputs, Tensor(b!)[] outputs, int capacity, int max_routes, int "
         "host_tokens, int abi_version=3) -> ()");
