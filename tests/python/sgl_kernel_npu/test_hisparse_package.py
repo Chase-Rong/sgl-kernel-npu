@@ -37,7 +37,11 @@ def test_stage_attention_project(tmp_path):
         "op_host/fused_sparse_attention_overlap_v4_def.cpp",
         "op_kernel/fused_sparse_attention_overlap_v4.cpp",
         "op_kernel/native/fsa/fsa_consumer_stages.h",
+        "op_kernel/native/fsa/a3/stages.h",
+        "op_kernel/native/fsa/a3/fsa_consumer_prepare_device.h",
         "op_kernel/native/fsa_attention/op_kernel/arch35/fsa_prepared_plan.h",
+        "op_kernel/arch22/fsa_a3_attention.h",
+        "op_kernel/fsa_v4_a3_pipeline.h",
         "op_kernel/common/CopyInL1.h",
         "op_kernel/arch35/util_regbase.h",
         "op_kernel/arch35/util.h",
@@ -100,7 +104,16 @@ def test_hisparse_wheel_identity(monkeypatch):
     )
 
 
-def test_build_stages_attention_wheel(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("arch_version", "soc", "compute_unit"),
+    [
+        ("2201", "Ascend910_9382", "ascend910_93"),
+        ("3510", "Ascend950DT_9582", "ascend950"),
+    ],
+)
+def test_build_stages_attention_wheel(
+    tmp_path, monkeypatch, arch_version, soc, compute_unit
+):
     import json
 
     monkeypatch.syspath_prepend(str(ROOT / "python/sgl_kernel_npu"))
@@ -108,13 +121,20 @@ def test_build_stages_attention_wheel(tmp_path, monkeypatch):
 
     package = tmp_path / "package/sgl_kernel_npu"
     (package / "lib").mkdir(parents=True)
-    (package / "_build_manifest.json").write_text('{"arch_version": "3510"}')
+    (package / "_build_manifest.json").write_text(
+        json.dumps({"arch_version": arch_version})
+    )
     directory = tmp_path / "build"
     monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path / "sdk"))
     vendor_name = "sgl_fsa_overlap"
 
     def simulate_toolchain(command, log):
         command = list(map(str, command))
+        if command[:2] == ["cmake", "-S"]:
+            if Path(command[2]).name == "fsa":
+                assert f"-DSOC_VERSION={soc}" in command
+            else:
+                assert f"-DASCEND_COMPUTE_UNIT={compute_unit}" in command
         if command[:2] == ["cmake", "--build"]:
             build = Path(command[2])
             if build.name == "fsa":
@@ -124,7 +144,7 @@ def test_build_stages_attention_wheel(tmp_path, monkeypatch):
             vendor = directory / "install/packages/vendors" / vendor_name
             for relative in (
                 "op_api/lib/libcust_opapi.so",
-                "op_impl/ai_core/tbe/kernel/ascend950/FusedSparseAttentionOverlapV4.o",
+                f"op_impl/ai_core/tbe/kernel/{compute_unit}/FusedSparseAttentionOverlapV4.o",
             ):
                 path = vendor / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -132,12 +152,11 @@ def test_build_stages_attention_wheel(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hisparse, "run", simulate_toolchain)
     monkeypatch.setattr(hisparse_native, "run", simulate_toolchain)
-    hisparse.build_hisparse(package, directory, jobs=3)
+    hisparse.build_hisparse(package, directory, jobs=3, arch_version=arch_version)
     assert [p.name for p in (package / "lib").iterdir()] == ["libsgl_fsa_extension.so"]
-    assert (
-        json.loads((package / "_build_manifest.json").read_text())["hisparse"]
-        == hisparse.BUILD
-    )
+    assert json.loads((package / "_build_manifest.json").read_text())[
+        "hisparse"
+    ] == hisparse.build_info(arch_version)
     assert (
         package / "_cann/vendors" / vendor_name / "op_api/lib/libcust_opapi.so"
     ).is_file()

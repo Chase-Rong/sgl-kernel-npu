@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build sgl-kernel-npu from selected AICORE, AICPU and HOST operators and Python sources."""
+
 import argparse
 import os
 import re
@@ -39,7 +40,7 @@ def arguments(argv=None):
     parser.add_argument(
         "--with-hisparse",
         action="store_true",
-        help="include Ascend950DT_9582 HiSparse operators in a CANN 9.3 wheel",
+        help="include A3 or A5 HiSparse external-plan operators in the wheel",
     )
     third_party = parser.add_mutually_exclusive_group()
     third_party.add_argument(
@@ -66,10 +67,8 @@ def arguments(argv=None):
         help="remove this build's intermediates; used alone, clean and exit",
     )
     args = parser.parse_args(argv)
-    if args.with_hisparse and (args.arch_version != "3510" or args.artifact != "wheel"):
-        parser.error(
-            "--with-hisparse requires --arch-version 3510 and --artifact wheel"
-        )
+    if args.with_hisparse and args.artifact != "wheel":
+        parser.error("--with-hisparse requires --artifact wheel")
     if args.cann_version and not args.plan:
         parser.error("--cann-version is only available with --plan")
     if not args.arch_version and argv != ["--make-clean"]:
@@ -120,9 +119,9 @@ def main(argv=None):
         import json
 
         if args.with_hisparse:
-            from build_tools.hisparse import BUILD
+            from build_tools.hisparse import build_info
 
-            plan.append({"hisparse": BUILD})
+            plan.append({"hisparse": build_info(args.arch_version)})
         print(json.dumps(plan, indent=2))
         return
     dependencies = build_dependencies(plan) if plan else []
@@ -153,7 +152,10 @@ def main(argv=None):
             from build_tools.hisparse import build_hisparse
 
             build_hisparse(
-                package, native_build.directory.parent / "hisparse", args.jobs
+                package,
+                native_build.directory.parent / "hisparse",
+                args.jobs,
+                arch_version=args.arch_version,
             )
         wheel = build_wheel(package)
         destination = output / wheel.name

@@ -26,7 +26,7 @@ def load_ops(namespace, filename, variable):
                 if not path.is_file():
                     raise RuntimeError(
                         f"Missing HiSparse library {path}. Install a wheel built with "
-                        f"--arch-version 3510 --with-hisparse, or set {variable}."
+                        f"--with-hisparse for this device, or set {variable}."
                     )
                 torch.ops.load_library(str(path))
             _loaded[filename] = (library, path)

@@ -1,4 +1,4 @@
-"""Ascend 950 external planner and V4 sparse attention bindings."""
+"""A3 and A5 external planner and V4 sparse attention bindings."""
 
 from ._library import load_ops as _load_ops
 

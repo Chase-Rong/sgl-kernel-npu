@@ -1,4 +1,4 @@
-"""Native external_plan correctness and graph replay on Ascend 950."""
+"""Native external_plan correctness and graph replay on A3 and A5."""
 
 import ctypes
 from uuid import uuid4
@@ -98,7 +98,8 @@ def test_hisparse_v4_attention(device, attention_host, heads):
 
     host, address = attention_host
     query, pages = attention_data(host, device, heads)
-    inputs = v4_inputs(query, host, address, pages, load_fsa().shared_workspace_bytes())
+    ops = load_fsa()
+    inputs = v4_inputs(query, host, address, pages, ops.shared_workspace_bytes())
     graph = torch.npu.NPUGraph()
 
     def check(result, offset, misses):
@@ -142,7 +143,7 @@ def test_hisparse_v4_attention(device, attention_host, heads):
         check(result, 512, 512)
         graph.replay()
         check(result, 512, 0)
-        profile_checked_graph(graph, hisparse_fused_attention_three_stage, heads)
+        profile_checked_graph(graph.replay, hisparse_fused_attention_three_stage, heads)
     finally:
         torch.npu.synchronize(device)
         graph.reset()

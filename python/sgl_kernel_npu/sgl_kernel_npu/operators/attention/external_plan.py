@@ -1,21 +1,21 @@
-"""Registered Ascend 950 HiSparse attention and residency operators."""
+"""Registered A3 and A5 HiSparse attention and residency operators."""
 
 from ...hisparse import load_fsa
 from ..utils.generation import Generation
 from ..utils.registry import get_impl_by_name, register_impl, register_operator
 
-_ARCH35 = {Generation.ARCH35}
+_GENERATIONS = {Generation.ARCH22, Generation.ARCH35}
 
 
 @register_impl(
     "attention.hisparse_fused_attention_three_stage",
     "auto",
-    supported_generations=_ARCH35,
+    supported_generations=_GENERATIONS,
 )
 @register_impl(
     "attention.hisparse_fused_attention_three_stage",
     "ascendc",
-    supported_generations=_ARCH35,
+    supported_generations=_GENERATIONS,
 )
 def _hisparse_fused_attention_three_stage(*args):
     return load_fsa().hisparse_fused_attention_three_stage(*args)

@@ -1,6 +1,6 @@
 # SGLang Kernels NPU
 
-The CANN 9.3 Ascend950DT_9582 wheel can include the external planner and V4 attention operators with host KV offload with `--with-hisparse`. See the [HiSparse build and API guide](../../docs/api/en/operators/attention/external_plan.md).
+The A3 (`2201`) and A5 (`3510`) wheels can include the external planner, V4 attention and Host KV operators with `--with-hisparse`. See the [HiSparse build and API guide](../../docs/api/en/operators/attention/external_plan.md).
 
 ## REFACTOR builds
 

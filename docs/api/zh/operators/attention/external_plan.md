@@ -4,10 +4,15 @@ HiSparse 在已注册的主机内存中保存分页 KV，在 NPU 上维护较小
 
 ## 安装
 
-在 Ascend950DT_9582 Linux 上加载 CANN 9.3 环境，安装配套的 PyTorch、torch_npu 和 Ascend 驱动头文件及库文件。V4 使用本仓库的算子源码及稀疏注意力公共头文件。
+在 Linux 上加载目标设备的 CANN 工具链，安装配套的 PyTorch、torch_npu 和 Ascend 驱动头文件及库文件。Wheel 打包目标架构的原生 Planner 和 V4 OPP。
+
+| 目标 | Wheel 选项 | 原生扩展 SoC | V4 编译目标 | Attention 数据类型 |
+| --- | --- | --- | --- | --- |
+| A3 | `--arch-version 2201` | `Ascend910_9382` | `ascend910_93` | BF16 |
+| A5 | `--arch-version 3510` | `Ascend950DT_9582` | `ascend950` | BF16、FP16 |
 
 ```bash
-python setup.py --arch-version 3510 --artifact wheel --without-third-party --with-hisparse
+python setup.py --arch-version 2201 --artifact wheel --without-third-party --with-hisparse
 python -m pip install --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
 ```
 
@@ -15,9 +20,11 @@ python -m pip install --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
 
 ## external planner 与 V4 注意力
 
-`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` 在当前流上执行元数据规划及 V4 注意力。输入 Query 和返回的注意力结果均为连续的 BF16 或 FP16 TND 张量，形状为 `[rows, heads, 512]`，本地头数为 16 或 32，RoPE 维度为 0。一个 KV 页包含 128 个 token。TopK 最大为 2051，每个请求最多支持六条查询路由。常驻容量和请求并集的宽度均须覆盖 `routes * TopK`。
+`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` 在当前流上执行元数据规划及 V4 注意力。输入 Query 和返回的注意力结果均为连续的 TND 张量，形状为 `[rows, heads, 512]`，本地头数为 16 或 32，RoPE 维度为 0。一个 KV 页包含 128 个 token。TopK 最大为 2051，每个请求最多支持六条查询路由。常驻容量和请求并集的宽度均须覆盖 `routes * TopK`。
 
 调用方提供规划输入和输出、请求及层状态、租约和适配缓冲区、主机张量和已注册的设备地址、NPU 常驻张量、页表，以及起始地址按 64 字节对齐的连续 NPU 字节工作区。算子返回注意力结果，同时更新 Torch schema 标注为可变的缓冲区。提交前会检查形状、数据类型及内存重叠。主机注册和所有相关缓冲区须保留到流及图回放完成。当前 token 异步回写时，可通过最后一个参数传入就绪事件。默认值 0 使用流上的先后顺序。
+
+A3 上调用方须将访问同一 resident 的算子执行、图回放和请求回收安排在同一流上，或通过等效的事件依赖保证顺序。
 
 ```python
 from sgl_kernel_npu.hisparse import load_fsa
