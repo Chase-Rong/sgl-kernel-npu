@@ -2,6 +2,7 @@
 #include "resident_lifecycle_contract.h"
 #include "shared_execution_adapter.h"
 #include "configured_resident.h"
+#include "fsa_platform.h"
 
 #include <ATen/DeviceGuard.h>
 #include <acl/acl_rt.h>
@@ -112,8 +113,8 @@ void CheckLease(at::TensorList lease, const at::Tensor &reference, const Geometr
 void CheckPlatform()
 {
     const auto *soc = aclrtGetSocName();
-    TORCH_CHECK(soc != nullptr && std::strncmp(soc, "Ascend950", 9) == 0,
-                "resident lifecycle requires the A5 SIMT backend");
+    TORCH_CHECK(FsaPlatform::Supports(FsaPlatform::Resolve(soc)), "resident lifecycle build does not support SoC ",
+                soc ? soc : "<null>");
 }
 
 template <size_t Count>

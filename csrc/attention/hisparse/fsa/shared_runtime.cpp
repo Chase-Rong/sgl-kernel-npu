@@ -1,5 +1,6 @@
 // Included once by fused_sparse_attention_overlap.cpp: ACL helpers have non-inline definitions.
 #include "shared_runtime.h"
+#include "fsa_platform.h"
 #include "shared_lifetime.h"
 #include "torch_helper.h"
 #include "external_host_mapping.h"
@@ -93,21 +94,16 @@ int64_t SharedLastWorkspaceBytes()
 int64_t SharedWorkspaceBytes()
 {
     const char *soc = aclrtGetSocName();
-    TORCH_CHECK(soc && std::strcmp(soc, "Ascend950DT_9582") == 0,
-                "external_plan currently supports Ascend950DT_9582; queried SoC is ", soc ? soc : "<null>");
+    const auto architecture = FsaPlatform::Resolve(soc);
+    TORCH_CHECK(FsaPlatform::Supports(architecture), "external_plan build does not support SoC ", soc ? soc : "<null>");
     auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance(soc);
-    TORCH_CHECK(platform && platform->GetSocVersion() == platform_ascendc::SocVersion::ASCEND950,
-                "external_plan CANN platform query failed for ", soc);
+    TORCH_CHECK(platform, "external_plan CANN platform query failed for ", soc);
     auto cores = platform->GetCoreNumAic();
     TORCH_CHECK(cores > 0, "external_plan CANN platform reported zero AIC cores");
-    // Exact A5 branch of the shared OPP GetWorkspaceSize (H16/H32, BF16/FP16).
-    constexpr int64_t bytes_per_core = int64_t(128) * 576 * 2 * 3;
-    constexpr int64_t max_bytes = std::numeric_limits<int64_t>::max();
-    TORCH_CHECK(cores <= max_bytes / bytes_per_core, "shared workspace size overflow");
-    auto core_bytes = bytes_per_core * cores;
-    auto libapi_bytes = platform->GetLibApiWorkSpaceSize();
-    TORCH_CHECK(libapi_bytes <= static_cast<uint64_t>(max_bytes - core_bytes), "shared workspace size overflow");
-    return static_cast<int64_t>(libapi_bytes) + core_bytes;
+    uint64_t workspaceBytes = 0;
+    TORCH_CHECK(FsaPlatform::WorkspaceBound(architecture, cores, platform->GetLibApiWorkSpaceSize(), workspaceBytes),
+                "shared workspace size overflow");
+    return static_cast<int64_t>(workspaceBytes);
 }
 namespace {
 void *SharedSymbol(const char *name)

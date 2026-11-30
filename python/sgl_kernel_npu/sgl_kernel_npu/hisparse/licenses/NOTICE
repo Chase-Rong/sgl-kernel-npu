@@ -2,9 +2,9 @@ The host KV registration, runtime bindings and tests were adapted from SGLang
 at 372efdd752201566caf514530540860c47a20cc5. SGLang code without separate
 license notices is distributed under Apache License 2.0.
 
-The host tiling and arch35 sparse-attention device sources in fsa_attention
+The host tiling and arch22/arch35 sparse-attention device sources in fsa_attention
 retain Huawei's CANN Open Software notices. The original adaptation identifies
-vLLM-Ascend's arch35 sparse attention as the source of the attention code
+vLLM-Ascend sparse attention as the source of the attention code
 (https://github.com/vllm-project/vllm-ascend). The kernels use common device
 headers from this repository's csrc/attention/sparse_flash_attention.
 

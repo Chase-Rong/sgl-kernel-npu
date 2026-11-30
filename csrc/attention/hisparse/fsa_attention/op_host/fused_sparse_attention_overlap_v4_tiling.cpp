@@ -1,6 +1,7 @@
 #include "fused_sparse_attention_overlap_v4_tiling.h"
 #include "../abi/fused_sparse_attention_overlap_v4_abi.h"
 #include <register/op_impl_registry.h>
+#include "tiling/platform/platform_ascendc.h"
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -126,8 +127,15 @@ ge::graphStatus TilingFusedSparseAttentionOverlapV4(gert::TilingContext *context
     // V4 uses 14-row KV transport batches: Attention peaks at 218144 bytes;
     // Prepare/publication use at most 134144/131072 bytes in separate phases.
     // TPipe::Reset reuses that storage; these phase budgets must not be added.
-    constexpr uint32_t dynamicUbBytes = 216U * 1024U;
-    if (context->SetDynUBufSize(dynamicUbBytes) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
+    auto *platformInfo = context->GetPlatformInfo();
+    if (!platformInfo) return ge::GRAPH_FAILED;
+    const auto architecture = platform_ascendc::PlatformAscendC(platformInfo).GetCurNpuArch();
+    if (architecture == NpuArch::DAV_3510) {
+        constexpr uint32_t dynamicUbBytes = 216U * 1024U;
+        if (context->SetDynUBufSize(dynamicUbBytes) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
+    } else if (architecture != NpuArch::DAV_2201 || context->GetInputDesc(0)->GetDataType() != ge::DT_BF16) {
+        return ge::GRAPH_FAILED;
+    }
     stage.legacyTilingBytes = legacyBytes;
     stage.attentionWorkspaceBytes = workspace[0];
     // All added stage scratch is UB and is reset before Attention/post reuse.

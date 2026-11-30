@@ -10,7 +10,7 @@ namespace sglang::npu_kernel {
 // device ELF. CANN binary and function handles belong to the active context.
 inline aclError LaunchConfigured(const void *binary, size_t binarySize, uint32_t blocks, void *stream,
                                  const void *arguments, uint32_t size, const char *name,
-                                 uint32_t dynamicUbBytes = 216U * 1024U)
+                                 [[maybe_unused]] uint32_t dynamicUbBytes = 216U * 1024U)
 {
     struct Binary {
         aclrtBinHandle handle;
@@ -48,6 +48,10 @@ inline aclError LaunchConfigured(const void *binary, size_t binarySize, uint32_t
             function = found->second;
         }
     }
+#if defined(FSA_TARGET_A3)
+    return aclrtLaunchKernelWithHostArgs(function, blocks, stream, nullptr, const_cast<void *>(arguments), size,
+                                         nullptr, 0);
+#else
     aclrtLaunchKernelAttr attributes[2]{};
     attributes[0].id = ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE;
     attributes[0].value.dynUBufSize = dynamicUbBytes;
@@ -56,5 +60,6 @@ inline aclError LaunchConfigured(const void *binary, size_t binarySize, uint32_t
     aclrtLaunchKernelCfg config{attributes, 2};
     return aclrtLaunchKernelWithHostArgs(function, blocks, stream, &config, const_cast<void *>(arguments), size,
                                          nullptr, 0);
+#endif
 }
 }  // namespace sglang::npu_kernel

@@ -1,7 +1,7 @@
 """Generate resident launchers from the SDK's exact argument ABI.
 
-The integration target is fsa_resident_kernel. sglang::npu_kernel::LaunchConfigured retains
-216 KiB dynamic UB and schedule mode 1; resident scratch uses at most 128 KiB.
+The integration target is fsa_resident_kernel. A5 uses 216 KiB dynamic UB
+and schedule mode 1. A3 uses its statically allocated UB and a single block.
 No planner binary, argument layout, or mutable device state is reused.
 """
 
@@ -78,9 +78,13 @@ def prepare(build, destination):
         '#include "configured_launch.h"\n'
         'extern "C" uint32_t AllocAscendMemDevice(void **, uint64_t);\n'
         'extern "C" uint32_t FreeAscendMemDevice(void *);\n'
+        'extern "C" uint32_t GetAscendCoreSyncAddr(void **);\n'
         "static const unsigned char residentBinary[] = {\n" + payload + "\n};\n"
         "static uint32_t ResidentConfiguredLaunch(uint32_t blocks, void *stream, "
         "const void *args, uint32_t size, const char *name) {\n"
+        "#if defined(FSA_TARGET_A3)\n"
+        "blocks = 1;\n"
+        "#endif\n"
         "return sglang::npu_kernel::LaunchConfigured(residentBinary, sizeof(residentBinary), "
         "blocks, stream, args, size, name);\n}\n" + "\n".join(functions) + "\n"
     )

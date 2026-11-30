@@ -4,10 +4,15 @@ HiSparse stores paged KV in registered host memory and keeps a smaller resident 
 
 ## Installation
 
-Source CANN 9.3 on Ascend950DT_9582 Linux and install matching PyTorch, torch_npu and Ascend driver headers and libraries. The wheel builds V4 from the operator sources and sparse attention headers in this repository.
+Source the target CANN toolkit on Linux and install matching PyTorch, torch_npu and Ascend driver headers and libraries. The wheel uses the native planner and V4 OPP for its target.
+
+| Target | Wheel option | Native SoC | V4 compute unit | Attention dtype |
+| --- | --- | --- | --- | --- |
+| A3 | `--arch-version 2201` | `Ascend910_9382` | `ascend910_93` | BF16 |
+| A5 | `--arch-version 3510` | `Ascend950DT_9582` | `ascend950` | BF16, FP16 |
 
 ```bash
-python setup.py --arch-version 3510 --artifact wheel --without-third-party --with-hisparse
+python setup.py --arch-version 2201 --artifact wheel --without-third-party --with-hisparse
 python -m pip install --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
 ```
 
@@ -15,9 +20,11 @@ Import the package before NPU initialization to register the bundled V4 vendor. 
 
 ## External planner and V4 attention
 
-`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` runs a metadata planner and the V4 attention consumer on the current stream. Query and result are contiguous BF16 or FP16 TND tensors shaped `[rows, heads, 512]` with 16 or 32 local heads and zero RoPE width. KV uses 128-token pages. TopK is at most 2051, with up to six query routes per request. Both the resident capacity and the union width must cover `routes * TopK`.
+`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` runs a metadata planner and the V4 attention consumer on the current stream. Query and result are contiguous TND tensors shaped `[rows, heads, 512]` with 16 or 32 local heads and zero RoPE width. KV uses 128-token pages. TopK is at most 2051, with up to six query routes per request. Both the resident capacity and the union width must cover `routes * TopK`.
 
 The caller supplies planner inputs and outputs, request and layer state, lease and adapter buffers, the host tensor and its registered device address, the NPU resident tensor, the block table and a contiguous 64-byte-aligned NPU byte workspace. The call returns the attention tensor and updates the buffers declared mutable in the Torch schema. The runtime checks each tensor's shape, dtype and aliasing before enqueue. Keep payloads, buffers and registrations live until stream work and graph replays finish. With an asynchronous current-token writeback, pass its readiness event as the last argument. The default event value of zero uses stream ordering.
+
+On A3, callers must order all accesses to shared resident state, including eager execution, graph replay and retirement, on one stream or with equivalent event dependencies.
 
 ```python
 from sgl_kernel_npu.hisparse import load_fsa

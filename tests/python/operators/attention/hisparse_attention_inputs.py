@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -59,9 +60,13 @@ def reference_attention(query, host, pages, logical):
 def device():
     from sgl_kernel_npu.operators.utils.generation import Generation, get_hardware
 
-    if get_hardware().generation != Generation.ARCH35:
-        pytest.skip("HiSparse requires Ascend 950")
-    return torch.device("npu", torch.npu.current_device())
+    generation = get_hardware().generation
+    index = torch.npu.current_device()
+    if generation == Generation.ARCH22 and not re.fullmatch(
+        r"Ascend910_93[0-9]*", torch.npu.get_device_name(index)
+    ):
+        pytest.skip("HiSparse external plan requires an A3 or A5 target")
+    return torch.device("npu", index)
 
 
 def require_extension(filename, variable):
@@ -95,10 +100,9 @@ def attention_host(device, hisparse_extension):
         ops.shm_allocator_free_by_name(name, device.index)
 
 
-def profile_checked_graph(graph, operator, heads):
-    # Replay the checked graph with its stable resident state.
+def profile_checked_graph(replay_graph, operator, heads):
     def replay():
-        graph.replay()
+        replay_graph()
 
     replay.func = operator
     replay.impl = "ascendc"

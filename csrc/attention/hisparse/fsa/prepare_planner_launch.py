@@ -54,7 +54,12 @@ def configured_function(stub, name, configured_name):
 SHARED_LAUNCH = """
 static uint32_t ExternalPlanLaunch(uint32_t blocks, void *stream, const void *args,
                                    uint32_t size, const char *name,
-                                   uint32_t W, uint32_t C, uint32_t K) {
+                                   [[maybe_unused]] uint32_t W, [[maybe_unused]] uint32_t C,
+                                   [[maybe_unused]] uint32_t K) {
+#if defined(FSA_TARGET_A3)
+    return sglang::npu_kernel::LaunchConfigured(plannerBinary, sizeof(plannerBinary), blocks, stream,
+                                                args, size, name);
+#else
     constexpr uint32_t ubUpperBound = 216U * 1024U;
     constexpr uint32_t systemReserve = 8U * 1024U;
     constexpr uint32_t minimumDCache = 32U * 1024U;
@@ -68,6 +73,7 @@ static uint32_t ExternalPlanLaunch(uint32_t blocks, void *stream, const void *ar
     if (configured > ubUpperBound) return 1U;
     return sglang::npu_kernel::LaunchConfigured(plannerBinary, sizeof(plannerBinary), blocks, stream,
                                                 args, size, name, static_cast<uint32_t>(configured));
+#endif
 }
 """
 
@@ -101,6 +107,7 @@ def prepare(build, destination):
         '#include "configured_launch.h"\n'
         'extern "C" uint32_t AllocAscendMemDevice(void **, uint64_t);\n'
         'extern "C" uint32_t FreeAscendMemDevice(void *);\n'
+        'extern "C" uint32_t GetAscendCoreSyncAddr(void **);\n'
         "static const unsigned char plannerBinary[] = {\n"
         + payload
         + "\n};\n"
