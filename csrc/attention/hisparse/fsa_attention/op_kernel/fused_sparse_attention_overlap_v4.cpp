@@ -1,5 +1,9 @@
 #include "kernel_operator.h"
 #include "fused_sparse_attention_overlap_v4_template_tiling_key.h"
+#if __CCE_AICORE__ == 220
+#include "arch22/fsa_a3_attention.h"
+#include "native/fsa/a3/control_runtime.h"
+#else
 // Reserve SIMT DCache while retaining the original attention compute tiles.
 #define FSA_ATTENTION_KV_BATCH_ROWS 14
 #define FSA_V4_SIMT_CACHE 1
@@ -14,18 +18,27 @@
 #include "simt_api/device_sync_functions.h"
 #include "simt_api/device_warp_functions.h"
 #endif
+#endif
 // CANN builds each template specialization into the same FATBIN. Application
 // VF bodies must not export duplicate named *_simt_entry symbols across them.
 // SDK/standard dependencies above stay in global scope; native wrappers retain
 // their original linkage because only this OPP translation unit wraps them.
 namespace {
+#if __CCE_AICORE__ == 220
+#include "native/fsa/a3/stages.h"
+#else
 #include "native/fsa/fsa_consumer_stages.h"
 #include "native/fsa/v4_parallel_preload.h"
 #include "native/fsa/fsa_finish_kernel.h"
 #include "native/fsa/checked_resident_complete_stages.h"
+#endif
 }  // namespace
 using namespace AscendC;
+#if __CCE_AICORE__ == 220
+#include "fsa_v4_a3_pipeline.h"
+#else
 #include "fsa_v4_pipeline.h"
+#endif
 #include "fsa_v4_schedule.h"
 
 namespace {
@@ -33,6 +46,12 @@ template <typename T, int FLASH_DECODE, int LAYOUT_T, int KV_LAYOUT_T, int TEMPL
 __aicore__ inline void RunFused(GM_ADDR (&inputs)[FsaV4::kInputCount], GM_ADDR output, GM_ADDR workspace,
                                 GM_ADDR tiling, const FsaV4::StageTiling &stage)
 {
+#if __CCE_AICORE__ == 220
+    TPipe pipe;
+    FsaV4::A3Pipeline pipeline{inputs, output, GetUserWorkspace(workspace),
+                              tiling + sizeof(FsaV4::StageTiling), stage};
+    FsaV4::RunSchedule<true>(pipeline, pipe);
+#else
     constexpr bool pageAttention = KV_LAYOUT_T == FUSED_SPARSE_ATTENTION_OVERLAP_LAYOUT_PA_BSND;
     constexpr auto layout = static_cast<FusedSparseAttentionOverlapLayoutArch35>(LAYOUT_T);
     constexpr auto kvLayout = static_cast<FusedSparseAttentionOverlapLayoutArch35>(KV_LAYOUT_T);
@@ -54,6 +73,7 @@ __aicore__ inline void RunFused(GM_ADDR (&inputs)[FsaV4::kInputCount], GM_ADDR o
     FsaV4::Pipeline<Cube, Vector> pipeline{inputs, output, GetUserWorkspace(workspace),
                                            tiling + sizeof(FsaV4::StageTiling), stage};
     FsaV4::RunSchedule(pipeline, pipe);
+#endif
 }
 }  // namespace
 

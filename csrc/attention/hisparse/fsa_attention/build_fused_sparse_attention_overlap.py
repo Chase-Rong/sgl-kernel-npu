@@ -12,6 +12,7 @@ DEVICE_HEADERS = (
     "fsa/resident_publication_stage.h",
     "fsa/shared_execution_stages.h",
     "fsa/checked_resident_complete_stages.h",
+    "fsa/a3/stages.h",
 )
 
 
