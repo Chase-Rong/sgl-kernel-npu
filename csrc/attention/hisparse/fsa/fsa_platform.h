@@ -19,12 +19,14 @@ inline Architecture Resolve(const char *soc) {
     return Architecture::Unsupported;
 }
 
-inline bool Supports(Architecture architecture) {
 #if defined(FSA_TARGET_A3)
-    return architecture == Architecture::A3;
+inline constexpr Architecture kTargetArchitecture = Architecture::A3;
 #else
-    return architecture == Architecture::A5;
+inline constexpr Architecture kTargetArchitecture = Architecture::A5;
 #endif
+
+inline bool Supports(Architecture architecture) {
+    return architecture == kTargetArchitecture;
 }
 
 inline bool A3PlannerScratchFits(uint64_t width, uint64_t capacity, uint64_t topK) {

@@ -1,6 +1,5 @@
 #include "resident_lifecycle.h"
 #include "resident_lifecycle_contract.h"
-#include "shared_execution_adapter.h"
 #include "configured_resident.h"
 #include "fsa_platform.h"
 
@@ -250,8 +249,7 @@ void AcquireCommon(at::TensorList inputs, at::TensorList outputs, int64_t capaci
 }
 
 void CompleteCommon(at::TensorList inputs, int64_t capacity, int64_t layer_index, bool check_epoch, int64_t abi,
-                    bool union_plan, bool unique_union = false, at::TensorList directory = {},
-                    at::TensorList checked_inputs = {}, at::TensorList finish = {})
+                    bool union_plan)
 {
     TORCH_CHECK(abi == ResidentLifecycle::kAbi && inputs.size() == (union_plan ? 26 : 25),
                 "resident complete ABI1 requires ", union_plan ? 26 : 25, " inputs");
@@ -265,109 +263,24 @@ void CompleteCommon(at::TensorList inputs, int64_t capacity, int64_t layer_index
                 "resident lifecycle invalid currentEpoch scalar or [1]");
     Check(inputs[24], keys, at::kInt, {}, "lifecycleError");
     CheckMutableAliases(inputs, {5, 10, 11, 12, 13, 17, 19, 21, 24});
-    uint32_t directory_width = 2;
-    while (directory_width < 2 * geometry.capacity)
-        directory_width <<= 1;
-    std::array<void *, 2> directory_pointers{};
-    const bool with_directory = !directory.empty();
-    if (with_directory) {
-        TORCH_CHECK(unique_union && directory.size() == 2, "invalid private publication directory");
-        Check(directory[0], keys, at::kInt, {geometry.requests, directory_width}, "directory entries");
-        Check(directory[1], keys, at::kLong, {geometry.requests, 8}, "directory control");
-        TORCH_CHECK(!Aliases(directory[0], directory[1]), "directory self alias");
-        for (const auto &tensor : directory)
-            for (const auto &input : inputs)
-                TORCH_CHECK(!Aliases(tensor, input), "directory/publication state alias");
-    }
-    if (!checked_inputs.empty()) {
-        TORCH_CHECK(with_directory && unique_union, "checked completion requires a private union directory");
-        ValidateSharedAdapterComplete(checked_inputs, inputs[22]);
-        TORCH_CHECK(checked_inputs[0].numel() == geometry.rows && checked_inputs[4].size(1) == geometry.topk &&
-                        checked_inputs[6].numel() == geometry.requests &&
-                        checked_inputs[11].size(1) == geometry.capacity,
-                    "checked completion/publication geometry differs");
-        for (const auto pair : {std::pair<size_t, size_t>{6, 0}, {7, 5}, {8, 4}, {9, 20}, {10, 19}, {13, 24}})
-            TORCH_CHECK(checked_inputs[pair.first].data_ptr() == inputs[pair.second].data_ptr(),
-                        "checked completion differs from the resident lease owner");
-        const int64_t bank_offset = geometry.layer * (int64_t(geometry.requests) * geometry.capacity + 1);
-        for (size_t field = 0; field < 2; ++field)
-            TORCH_CHECK(checked_inputs[11 + field].data_ptr() ==
-                            static_cast<const bool *>(inputs[12 + field].data_ptr()) + bank_offset,
-                        "checked completion differs from the resident payload bank");
-        for (size_t field = 0; field < 6; ++field) {
-            for (size_t changed : {size_t(5), size_t(10), size_t(11), size_t(12), size_t(13), size_t(17), size_t(19),
-                                   size_t(21), size_t(24)})
-                TORCH_CHECK(!Overlaps(checked_inputs[field], inputs[changed]),
-                            "checked completion input/publication mutation alias");
-            for (const auto &tensor : directory)
-                TORCH_CHECK(!Overlaps(checked_inputs[field], tensor), "checked completion input/directory alias");
-        }
-        for (size_t field = 0; field < inputs.size(); ++field)
-            if (field != 22)
-                TORCH_CHECK(!Overlaps(inputs[22], inputs[field]), "checked success/publication input alias");
-    }
     c10::DeviceGuard guard(keys.device());
     CheckPlatform();
     const auto stream = c10_npu::getCurrentNPUStream();
     TORCH_CHECK(stream.device_index() == keys.device().index(), "resident complete device mismatch");
     const auto source = Record<26>(inputs, stream);
-    std::array<void *, 3> finish_pointers{};
-    uint32_t finish_tokens = 0, finish_heads = 0;
-    if (!finish.empty()) {
-        TORCH_CHECK(finish.size() == 3 && !checked_inputs.empty(),
-                    "private finish requires output, row mapping and native owners");
-        const auto &output = finish[0];
-        TORCH_CHECK(output.device() == keys.device() && output.is_contiguous() && output.dim() == 3 &&
-                        output.size(0) > 0 && output.size(0) <= 6144 &&
-                        output.size(1) > 0 && output.size(1) <= UINT32_MAX / 512 && output.size(2) == 512 &&
-                        (output.scalar_type() == at::kHalf || output.scalar_type() == at::kBFloat16),
-                    "private finish requires contiguous NoPE512 output and a uint32 row width");
-        Check(finish[1], keys, at::kInt, {output.size(0)}, "private finish row mapping");
-        Check(finish[2], keys, at::kLong, {geometry.rows}, "private finish native owners");
-        for (const auto &tensor : inputs)
-            TORCH_CHECK(!Overlaps(output, tensor), "private finish output/state alias");
-        for (const auto &tensor : checked_inputs)
-            TORCH_CHECK(!Overlaps(output, tensor), "private finish output/adapter alias");
-        for (const auto &tensor : directory)
-            TORCH_CHECK(!Overlaps(output, tensor), "private finish output/directory alias");
-        TORCH_CHECK(!Overlaps(output, finish[1]), "private finish output/row alias");
-        TORCH_CHECK(!Overlaps(output, finish[2]), "private finish output/owner alias");
-        finish_pointers = Record<3>(finish, stream);
-        finish_tokens = output.size(0);
-        finish_heads = output.size(1);
-    }
-    std::array<void *, 14> checked_pointers{};
-    if (!checked_inputs.empty()) checked_pointers = Record<14>(checked_inputs, stream);
-    if (with_directory) directory_pointers = Record<2>(directory, stream);
     void *raw_stream = stream.stream(false);
     const uint32_t blocks = std::min<uint32_t>(8, (geometry.requests + 1) / 2);
     auto launch = [=]() -> int {
-        auto dispatch = [&](auto configured, auto... directory_arguments) {
-            return configured(blocks, raw_stream, source[0], source[1], source[2], source[3], source[4], source[5],
-                              source[6], source[7], source[8], source[9], source[10], source[11], source[12],
-                              source[13], source[14], source[15], source[16], source[17], source[18], source[19],
-                              source[20], source[21], source[22], source[23], source[24],
-                              union_plan ? source[25] : nullptr, geometry.rows, geometry.topk, geometry.requests,
-                              geometry.capacity, geometry.layers, geometry.layer, static_cast<uint32_t>(check_epoch),
-                              directory_arguments...);
-        };
-        const auto status =
-            !checked_inputs.empty()
-                ? dispatch(shared_checked_resident_complete_configured, directory_pointers[0], directory_pointers[1],
-                           directory_width, checked_pointers[0], checked_pointers[1], checked_pointers[2],
-                           checked_pointers[3], checked_pointers[4], checked_pointers[5], finish_pointers[0],
-                           finish_pointers[1], finish_pointers[2], finish_tokens, finish_heads)
-            : with_directory ? dispatch(resident_union_publish_directory_configured, directory_pointers[0],
-                                        directory_pointers[1], directory_width)
-            : unique_union   ? dispatch(resident_union_publish_configured)
-                             : dispatch(resident_complete_configured);
+        const auto status = resident_complete_configured(
+            blocks, raw_stream, source[0], source[1], source[2], source[3], source[4], source[5], source[6],
+            source[7], source[8], source[9], source[10], source[11], source[12], source[13], source[14], source[15],
+            source[16], source[17], source[18], source[19], source[20], source[21], source[22], source[23], source[24],
+            union_plan ? source[25] : nullptr, geometry.rows, geometry.topk, geometry.requests, geometry.capacity,
+            geometry.layers, geometry.layer, static_cast<uint32_t>(check_epoch));
         TORCH_CHECK(status == 0, "resident complete enqueue failed: ", status);
         return status;
     };
-    at_npu::native::OpCommand::RunOpApi(!checked_inputs.empty() ? "hisparse_checked_finalize"
-                                        : unique_union          ? "hisparse_union_publish"
-                                                       : (union_plan ? "resident_union_complete" : "resident_complete"),
-                                        launch);
+    at_npu::native::OpCommand::RunOpApi(union_plan ? "resident_union_complete" : "resident_complete", launch);
 }
 }  // namespace
 
@@ -390,26 +303,6 @@ void ResidentComplete(at::TensorList inputs, int64_t capacity, int64_t layer_ind
 void ResidentUnionComplete(at::TensorList inputs, int64_t capacity, int64_t layer_index, bool check_epoch, int64_t abi)
 {
     CompleteCommon(inputs, capacity, layer_index, check_epoch, abi, true);
-}
-
-void ResidentUnionPublish(at::TensorList inputs, int64_t capacity, int64_t layer_index)
-{
-    CompleteCommon(inputs, capacity, layer_index, false, ResidentLifecycle::kAbi, true, true);
-}
-
-void ResidentUnionPublishDirectory(at::TensorList inputs, at::TensorList directory, int64_t capacity,
-                                   int64_t layer_index)
-{
-    CompleteCommon(inputs, capacity, layer_index, false, ResidentLifecycle::kAbi, true, true, directory);
-}
-
-void ResidentUnionPublishDirectoryChecked(at::TensorList inputs, at::TensorList directory,
-                                          at::TensorList checked_inputs, int64_t capacity, int64_t layer_index,
-                                          at::TensorList finish)
-{
-    TORCH_CHECK(checked_inputs.size() == 14, "checked publication requires fourteen adapter inputs");
-    CompleteCommon(inputs, capacity, layer_index, false, ResidentLifecycle::kAbi, true, true, directory, checked_inputs,
-                   finish);
 }
 
 }  // namespace sglang::npu_kernel

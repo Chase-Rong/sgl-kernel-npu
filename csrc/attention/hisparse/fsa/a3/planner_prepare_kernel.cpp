@@ -10,7 +10,6 @@
 #include "fsa_producer_lease_kernel.h"
 #include "resident_directory_kernel.h"
 #include "fsa_builtin_metadata_kernel.h"
-#include "fsa_consumer_prepare_device.h"
 #include "plan_dma.h"
 #include "lease_data.h"
 using namespace AscendC;
@@ -738,32 +737,6 @@ struct ProducerLeaseArguments {
     int64_t layerId;
 };
 
-struct BuiltinMetadataArguments {
-    GM_ADDR topk;
-    GM_ADDR table;
-    GM_ADDR positions;
-    GM_ADDR generations;
-    GM_ADDR epoch;
-    GM_ADDR identity;
-    GM_ADDR allocated;
-    GM_ADDR payload;
-    GM_ADDR reusable;
-    uint32_t positionBytes;
-    uint32_t mutableTail;
-    uint32_t layers;
-    int64_t tableStride;
-    int64_t columnStride;
-};
-
-struct ConsumerPayloadArguments {
-    GM_ADDR hostKv;
-    GM_ADDR selectionKv;
-    int64_t hostPages;
-    uint32_t elementBytes;
-    uint32_t headSize;
-};
-
-template <bool exportRows = true>
 __aicore__ inline void LaunchPlannerPrepare(
     GM_ADDR keys, GM_ADDR ends, GM_ADDR owners, GM_ADDR stable, GM_ADDR logical, GM_ADDR lengths,
     GM_ADDR identity, GM_ADDR allocated, GM_ADDR payload, GM_ADDR reusable,
@@ -779,13 +752,10 @@ __aicore__ inline void LaunchPlannerPrepare(
     GM_ADDR generation, GM_ADDR mappingEpoch, GM_ADDR plannerVersion,
     GM_ADDR physicalSnapshot, GM_ADDR rowUnionCache, GM_ADDR unionKeysCache,
     GM_ADDR unionOwnersCache, GM_ADDR unionCountCache, GM_ADDR header,
-    GM_ADDR stats, int64_t namespaceTag, GM_ADDR executionTable = nullptr,
-    uint32_t tableColumns = 0, const ProducerLeaseArguments *lease = nullptr,
-    GM_ADDR directoryEntries = nullptr, GM_ADDR directoryControl = nullptr,
-    uint32_t directoryWidth = 0, const BuiltinMetadataArguments *metadata = nullptr,
-    const ConsumerPayloadArguments *consumer = nullptr,
-    bool generatedMetadata = false, uint32_t executionPhase = 0, bool pooledFour = false,
-    __gm__ const int32_t *prepared = nullptr) {
+    GM_ADDR stats, int64_t namespaceTag, GM_ADDR executionTable, uint32_t tableColumns,
+    const ProducerLeaseArguments *lease, GM_ADDR directoryEntries, GM_ADDR directoryControl,
+    uint32_t directoryWidth, uint32_t executionPhase, bool pooledFour,
+    __gm__ const int32_t *prepared) {
 #if __CCE_AICORE__ == 220 || defined(FSA_A3_CONTROL_CPU_TEST)
     if (FsaA3Control::IsExecutor()) {
     TPipe pipe;
@@ -802,30 +772,8 @@ __aicore__ inline void LaunchPlannerPrepare(
     for (uint32_t b = 0; b < B; b += 1U) {
         if (executionPhase != 2) {
         if (prepared != nullptr && prepared[b] != 0) continue;
-        if (metadata != nullptr) {
-            FsaA3Control::Fence();
-            FsaBuiltinMetadata::Generate(
-                (__gm__ const int32_t *)metadata->topk, (__gm__ const int32_t *)metadata->table,
-                metadata->tableStride, metadata->columnStride,
-                (__gm__ const void *)metadata->positions, metadata->positionBytes,
-                (__gm__ const int64_t *)metadata->generations, (__gm__ const int64_t *)metadata->epoch,
-                (__gm__ const int32_t *)ends, (__gm__ const int64_t *)owners, (__gm__ const int32_t *)lengths,
-                (__gm__ int32_t *)logical, (__gm__ int64_t *)keys, (__gm__ bool *)stable,
-                (__gm__ int32_t *)executionTable, (__gm__ int64_t *)metadata->identity,
-                (__gm__ bool *)metadata->allocated, (__gm__ bool *)metadata->payload,
-                (__gm__ bool *)metadata->reusable, (__gm__ int64_t *)lease->generation,
-                (__gm__ int64_t *)lease->epoch, (__gm__ int64_t *)lease->version,
-                (__gm__ int8_t *)lease->release, (__gm__ bool *)lease->blocked,
-                (__gm__ const int32_t *)lease->aggregate, (__gm__ int32_t *)error,
-                reinterpret_cast<__ubuf__ int64_t *>(scratch.GetPhyAddr()),
-                b, B, T, K, Q, C, metadata->layers, tableColumns, R, hostTokens, metadata->mutableTail,
-                false, (__gm__ const int32_t *)nullptr, uint32_t{1}, uint32_t{1},
-                uint32_t{0}, uint32_t{0}, int64_t{0}, int64_t{1}, int64_t{1},
-                uint32_t{0}, (__gm__ int64_t *)nullptr, (__gm__ int32_t *)nullptr);
-            FsaA3Control::Fence();
-        }
         FsaA3Control::Fence();
-        ExternalPlan::Prepare<exportRows>(
+        ExternalPlan::Prepare<false>(
             (__gm__ const int64_t *)keys, (__gm__ const int32_t *)ends,
             (__gm__ const int64_t *)owners, (__gm__ const bool *)stable,
             (__gm__ const int32_t *)logical, (__gm__ const int32_t *)lengths,
@@ -852,7 +800,7 @@ __aicore__ inline void LaunchPlannerPrepare(
             protectedWords > C ? reinterpret_cast<__ubuf__ int32_t *>(protect.GetPhyAddr()) + C : nullptr,
             (__gm__ int32_t *)directoryEntries, (__gm__ int64_t *)directoryControl,
             directoryWidth, lease != nullptr ? (__gm__ const int64_t *)lease->serial : nullptr,
-            metadata != nullptr || generatedMetadata, pooledFour, &transfer);
+            true, pooledFour, &transfer);
         FsaA3Control::Fence();
         }
         if (lease != nullptr && executionPhase != 1) {
@@ -875,26 +823,15 @@ __aicore__ inline void LaunchPlannerPrepare(
                 (__gm__ bool *)lease->cacheable, (__gm__ int32_t *)lease->counts,
                 (__gm__ int64_t *)lease->expected, (__gm__ int64_t *)lease->nativeOwners,
                 (__gm__ int32_t *)lease->nativeRows,
-                executionPhase == 0 ? (__gm__ int32_t *)nullptr : (__gm__ int32_t *)lease->nativeLogical,
-                executionPhase == 0 ? (__gm__ int32_t *)nullptr : (__gm__ int32_t *)lease->nativeUnion, (__gm__ const int32_t *)rowRequests,
+                (__gm__ int32_t *)lease->nativeLogical, (__gm__ int32_t *)lease->nativeUnion,
+                (__gm__ const int32_t *)rowRequests,
                 (__gm__ const int32_t *)safe, (__gm__ const int32_t *)rowUnion,
                 (__gm__ int16_t *)membership, (__gm__ int32_t *)status,
                 (__ubuf__ uint32_t *)scratch.GetPhyAddr(),
                 b, B, T, K, W, C, Q, namespaceTag, lease->layerId,
-                (__gm__ const bool *)unionMiss, generatedMetadata ||
-                    (executionPhase == 0 && scratch.GetValue(252) != 0),
+                (__gm__ const bool *)unionMiss, true,
                 prepared != nullptr && prepared[b] == 2);
             FsaA3Control::Fence();
-            if (consumer != nullptr) {
-                FsaConsumerDma::PrepareBatch(consumer->hostKv, consumer->selectionKv,
-                    executionTable, lengths, ends, logical, lease->nativeOwners,
-                    lease->nativeRows, rowUnion, unionKeys, unionSlots, counts,
-                    unionMiss, unionOwners, ready, status, completion, counters, safe,
-                    membership, selectionTable, selectionStatus, B, T, K, W, C, Q,
-                    tableColumns, S, consumer->hostPages, consumer->elementBytes,
-                    consumer->headSize, 2, b, hash, scratch,
-                    hash.template ReinterpretCast<uint16_t>()[512]);
-            }
         }
     }
     if (B == 1 && lease != nullptr && executionPhase == 2 &&
@@ -913,56 +850,4 @@ __aicore__ inline void LaunchPlannerPrepare(
 #endif
 }
 
-extern "C" __global__ __aicore__ void external_plan_prepare(
-    GM_ADDR keys, GM_ADDR ends, GM_ADDR owners, GM_ADDR stable, GM_ADDR logical, GM_ADDR lengths,
-    GM_ADDR identity, GM_ADDR allocated, GM_ADDR payload, GM_ADDR reusable,
-    GM_ADDR inflight, GM_ADDR blocked, GM_ADDR release, GM_ADDR error,
-    GM_ADDR rowSlots, GM_ADDR rowMiss, GM_ADDR rowWriter, GM_ADDR rowCache,
-    GM_ADDR rowOwners, GM_ADDR rowRequests, GM_ADDR rowUnion,
-    GM_ADDR unionKeys, GM_ADDR unionSlots, GM_ADDR unionOwners, GM_ADDR unionMiss, GM_ADDR unionCache,
-    GM_ADDR counts, GM_ADDR overflow, GM_ADDR victims, GM_ADDR ready, GM_ADDR status,
-    GM_ADDR completion, GM_ADDR counters, GM_ADDR safe, GM_ADDR membership,
-    GM_ADDR selectionTable, GM_ADDR selectionStatus,
-    uint32_t B, uint32_t T, uint32_t K, uint32_t W, uint32_t C, uint32_t Q,
-    uint32_t R, uint32_t S, int64_t hostTokens) {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    FsaA3Control::Invocation a3Invocation(keys);
-    LaunchPlannerPrepare(keys, ends, owners, stable, logical, lengths,
-        identity, allocated, payload, reusable, inflight, blocked, release, error,
-        rowSlots, rowMiss, rowWriter, rowCache, rowOwners, rowRequests, rowUnion,
-        unionKeys, unionSlots, unionOwners, unionMiss, unionCache, counts, overflow,
-        victims, ready, status, completion, counters, safe, membership, selectionTable,
-        selectionStatus, B, T, K, W, C, Q, R, S, hostTokens,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nullptr, 0);
-}
-
-extern "C" __global__ __aicore__ void external_plan_prepare_cached(
-    GM_ADDR keys, GM_ADDR ends, GM_ADDR owners, GM_ADDR stable, GM_ADDR logical, GM_ADDR lengths,
-    GM_ADDR identity, GM_ADDR allocated, GM_ADDR payload, GM_ADDR reusable,
-    GM_ADDR inflight, GM_ADDR blocked, GM_ADDR release, GM_ADDR error,
-    GM_ADDR rowSlots, GM_ADDR rowMiss, GM_ADDR rowWriter, GM_ADDR rowCache,
-    GM_ADDR rowOwners, GM_ADDR rowRequests, GM_ADDR rowUnion,
-    GM_ADDR unionKeys, GM_ADDR unionSlots, GM_ADDR unionOwners, GM_ADDR unionMiss, GM_ADDR unionCache,
-    GM_ADDR counts, GM_ADDR overflow, GM_ADDR victims, GM_ADDR ready, GM_ADDR status,
-    GM_ADDR completion, GM_ADDR counters, GM_ADDR safe, GM_ADDR membership,
-    GM_ADDR selectionTable, GM_ADDR selectionStatus,
-    uint32_t B, uint32_t T, uint32_t K, uint32_t W, uint32_t C, uint32_t Q,
-    uint32_t R, uint32_t S, int64_t hostTokens,
-    GM_ADDR generation, GM_ADDR mappingEpoch, GM_ADDR plannerVersion,
-    GM_ADDR physicalSnapshot, GM_ADDR rowUnionCache, GM_ADDR unionKeysCache,
-    GM_ADDR unionOwnersCache, GM_ADDR unionCountCache, GM_ADDR header,
-    GM_ADDR stats, int64_t namespaceTag) {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    FsaA3Control::Invocation a3Invocation(keys);
-    LaunchPlannerPrepare(keys, ends, owners, stable, logical, lengths,
-        identity, allocated, payload, reusable, inflight, blocked, release, error,
-        rowSlots, rowMiss, rowWriter, rowCache, rowOwners, rowRequests, rowUnion,
-        unionKeys, unionSlots, unionOwners, unionMiss, unionCache, counts, overflow,
-        victims, ready, status, completion, counters, safe, membership, selectionTable,
-        selectionStatus, B, T, K, W, C, Q, R, S, hostTokens,
-        generation, mappingEpoch, plannerVersion, physicalSnapshot, rowUnionCache,
-        unionKeysCache, unionOwnersCache, unionCountCache, header, stats, namespaceTag);
-}
-#include "planner_execution_entry.h"
 #include "planner_fused_entry.h"

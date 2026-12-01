@@ -9,7 +9,7 @@
 #define FSA_V4_SIMT_CACHE 1
 #define FSA_V4_PARALLEL_PRELOAD 1
 #include "arch35/fused_sparse_attention_overlap_kernel_mla.h"
-#include "../abi/fused_sparse_attention_overlap_v4_abi.h"
+#include "../common/fused_sparse_attention_overlap_v4_contract.h"
 #include <cstdint>
 #if __CCE_AICORE__ == 310
 #include "simt_api/asc_simt.h"

@@ -1,5 +1,5 @@
 #pragma once
-#include "../../abi/fused_sparse_attention_overlap_v4_abi.h"
+#include "../../common/fused_sparse_attention_overlap_v4_contract.h"
 #include "fused_sparse_attention_overlap_kernel_mla.h"
 
 namespace FsaA3 {

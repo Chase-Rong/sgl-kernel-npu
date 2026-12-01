@@ -160,8 +160,6 @@ __aicore__ inline void LaunchResidentComplete(
     }
 #endif
 }
-#include "resident_publish_entry.h"
 #include "shared_execution_adapter_entry.h"
-#include "checked_resident_complete_entry.h"
 #include "resident_union_entry.h"
 #endif

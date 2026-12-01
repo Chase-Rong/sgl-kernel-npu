@@ -44,12 +44,6 @@ __simt_vf__ __launch_bounds__(256) void GatherVersions(__gm__ const int64_t *pre
 }  // namespace
 #endif
 
-// Independent entry: the legacy execution entry's arguments retain their
-// order, followed by raw-input geometry, two [B] int64 outputs, and the
-// independent unfiltered int32 rawSelection[T,K] output at the end.
-// Host must qualify the mixed-core SyncAll launch (1..min(8, platform AICs)),
-// validate all geometry/spans/aliases, and keep source/length/output addresses
-// stable through capture. realRows is a capture-fixed scalar in this ABI.
 extern "C" __global__ __aicore__ void external_plan_prepare_fused(
     GM_ADDR keys, GM_ADDR ends, GM_ADDR owners, GM_ADDR stable, GM_ADDR logical, GM_ADDR lengths, GM_ADDR identity,
     GM_ADDR allocated, GM_ADDR payload, GM_ADDR reusable, GM_ADDR inflight, GM_ADDR blocked, GM_ADDR release,
@@ -102,7 +96,6 @@ extern "C" __global__ __aicore__ void external_plan_prepare_fused(
                                  nativeUnion,
                                  layerId};
 
-    const bool closed = lease.nativeLogical == nullptr && lease.nativeUnion == nullptr;
 
     // Metadata owns only 1 KiB UB; the VF finishes before Reset releases it.
     // Each metadata executor expands its source once, writes the unfiltered
@@ -157,29 +150,16 @@ extern "C" __global__ __aicore__ void external_plan_prepare_fused(
     // Each LaunchPlannerPrepare invocation has its own TPipe lifetime; peak
     // scratch is the original 2*W*4 + protectedWords*4 + 256*4, not their sum.
     for (uint32_t phase = 1; phase <= 2; ++phase) {
-        if (closed) {
-            LaunchPlannerPrepare<false>(
-                keys, ends, owners, stable, logical, lengths, identity, allocated, payload, reusable, inflight, blocked,
-                release, error, rowSlots, rowMiss, rowWriter, rowCache, rowOwners, rowRequests, rowUnion, unionKeys,
-                unionSlots, unionOwners, unionMiss, unionCache, counts, overflow, victims, ready, status, completion,
-                counters, safe, membership, selectionTable, selectionStatus, B, T, K, W, C, Q, R, S, hostTokens,
-                generation, mappingEpoch, plannerVersion, physicalSnapshot, rowUnionCache, unionKeysCache,
-                unionOwnersCache, unionCountCache, header, stats, namespaceTag, table, columns, &lease,
-                directoryEntries, directoryControl, directoryWidth, nullptr, nullptr, true, phase,
-                inputFormat == static_cast<uint32_t>(FsaPlannerInput::Format::Pooled) && poolSize == 4 &&
-                    sourceColumns == 512);
-        } else {
-            LaunchPlannerPrepare<true>(
-                keys, ends, owners, stable, logical, lengths, identity, allocated, payload, reusable, inflight, blocked,
-                release, error, rowSlots, rowMiss, rowWriter, rowCache, rowOwners, rowRequests, rowUnion, unionKeys,
-                unionSlots, unionOwners, unionMiss, unionCache, counts, overflow, victims, ready, status, completion,
-                counters, safe, membership, selectionTable, selectionStatus, B, T, K, W, C, Q, R, S, hostTokens,
-                generation, mappingEpoch, plannerVersion, physicalSnapshot, rowUnionCache, unionKeysCache,
-                unionOwnersCache, unionCountCache, header, stats, namespaceTag, table, columns, &lease,
-                directoryEntries, directoryControl, directoryWidth, nullptr, nullptr, true, phase,
-                inputFormat == static_cast<uint32_t>(FsaPlannerInput::Format::Pooled) && poolSize == 4 &&
-                    sourceColumns == 512);
-        }
+        LaunchPlannerPrepare(
+            keys, ends, owners, stable, logical, lengths, identity, allocated, payload, reusable, inflight, blocked,
+            release, error, rowSlots, rowMiss, rowWriter, rowCache, rowOwners, rowRequests, rowUnion, unionKeys,
+            unionSlots, unionOwners, unionMiss, unionCache, counts, overflow, victims, ready, status, completion,
+            counters, safe, membership, selectionTable, selectionStatus, B, T, K, W, C, Q, R, S, hostTokens,
+            generation, mappingEpoch, plannerVersion, physicalSnapshot, rowUnionCache, unionKeysCache,
+            unionOwnersCache, unionCountCache, header, stats, namespaceTag, table, columns, &lease,
+            directoryEntries, directoryControl, directoryWidth, phase,
+            inputFormat == static_cast<uint32_t>(FsaPlannerInput::Format::Pooled) && poolSize == 4 &&
+                sourceColumns == 512);
         PipeBarrier<PIPE_ALL>();
         if (phase == 1) {
             SyncAll<false>();

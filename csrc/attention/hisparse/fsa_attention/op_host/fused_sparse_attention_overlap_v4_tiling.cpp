@@ -1,5 +1,5 @@
 #include "fused_sparse_attention_overlap_v4_tiling.h"
-#include "../abi/fused_sparse_attention_overlap_v4_abi.h"
+#include "../common/fused_sparse_attention_overlap_v4_contract.h"
 #include <register/op_impl_registry.h>
 #include "tiling/platform/platform_ascendc.h"
 #include <cstring>
@@ -7,8 +7,8 @@
 #include <limits>
 
 namespace optiling {
-ge::graphStatus TilingFusedSparseAttentionOverlap(gert::TilingContext *context);
-ge::graphStatus TilingPrepareForFusedSparseAttentionOverlap(gert::TilingParseContext *context);
+ge::graphStatus BuildFsaV4AttentionTiling(gert::TilingContext *context);
+ge::graphStatus TilingPrepareForFusedSparseAttentionOverlapV4(gert::TilingParseContext *context);
 
 namespace {
 bool Shape(gert::TilingContext *context, uint32_t index, ge::DataType type, std::initializer_list<int64_t> dims)
@@ -28,7 +28,7 @@ int64_t Dim(gert::TilingContext *context, uint32_t index, uint32_t axis)
     if (!shape || shape->GetStorageShape().GetDimNum() <= axis) return -1;
     return shape->GetStorageShape().GetDim(axis);
 }
-bool Geometry(gert::TilingContext *context, FsaV4::StageTiling &p)
+bool Geometry(gert::TilingContext *context, bool isA5, FsaV4::StageTiling &p)
 {
     const auto *attrs = context->GetAttrs();
     if (!attrs) return false;
@@ -42,12 +42,10 @@ bool Geometry(gert::TilingContext *context, FsaV4::StageTiling &p)
     const int64_t blocks = Dim(context, 11, 1), pages = Dim(context, 10, 0);
     const int64_t N = Dim(context, 4, 1), S = Dim(context, 12, 2);
     const int64_t L = Dim(context, 42, 0), P = Dim(context, 1, 0);
-    // MLA tiling checks the query group size and selects its core geometry.
-    if (B <= 0 || B > 1024 || T < B || H <= 0 || H > UINT32_MAX ||
-        K <= 0 || K > 2051 || T > INT32_MAX / K || W < K ||
-        W > 16384 || W % 16 || blocks <= 0 || blocks > 128 || pages <= 0 || pages % blocks || N <= 0 ||
-        N > UINT32_MAX || S <= K || S > UINT32_MAX || L <= 0 || L > UINT32_MAX || *layer < 0 || *layer >= L || P <= 0 ||
-        P > INT64_MAX / (128 * 512 * 2))
+    if (B <= 0 || B > 1024 || T < B || !FsaV4::SupportsQueryHeads(H, isA5) || K <= 0 || K > 2051 ||
+        T > INT32_MAX / K || W < K || W > 16384 || W % 16 || blocks <= 0 || blocks > 128 || pages <= 0 ||
+        pages % blocks || N <= 0 || N > UINT32_MAX || S <= K || S > UINT32_MAX || L <= 0 || L > UINT32_MAX ||
+        *layer < 0 || *layer >= L || P <= 0 || P > INT64_MAX / (128 * 512 * 2))
         return false;
     const int64_t C = blocks * 128, Q = pages / blocks;
     if (Q <= 1 || Q > 32767 || L > INT64_MAX / (Q * C + 1) / 8) return false;
@@ -114,10 +112,16 @@ bool Geometry(gert::TilingContext *context, FsaV4::StageTiling &p)
 
 ge::graphStatus TilingFusedSparseAttentionOverlapV4(gert::TilingContext *context)
 {
+    if (!context) return ge::GRAPH_FAILED;
+    auto *platformInfo = context->GetPlatformInfo();
+    if (!platformInfo) return ge::GRAPH_FAILED;
+    const auto architecture = platform_ascendc::PlatformAscendC(platformInfo).GetCurNpuArch();
+    const bool isA5 = architecture == NpuArch::DAV_3510;
+    if (!isA5 && architecture != NpuArch::DAV_2201) return ge::GRAPH_FAILED;
     FsaV4::StageTiling stage{};
-    if (!context || !Geometry(context, stage)) return ge::GRAPH_FAILED;
+    if (!Geometry(context, isA5, stage)) return ge::GRAPH_FAILED;
     // Compute the Attention payload, launch geometry and workspace verbatim.
-    if (TilingFusedSparseAttentionOverlap(context) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
+    if (BuildFsaV4AttentionTiling(context) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
     auto *raw = context->GetRawTilingData();
     auto *workspace = context->GetWorkspaceSizes(1);
     if (!raw || !workspace) return ge::GRAPH_FAILED;
@@ -129,13 +133,10 @@ ge::graphStatus TilingFusedSparseAttentionOverlapV4(gert::TilingContext *context
     // V4 uses 14-row KV transport batches: Attention peaks at 218144 bytes;
     // Prepare/publication use at most 134144/131072 bytes in separate phases.
     // TPipe::Reset reuses that storage; these phase budgets must not be added.
-    auto *platformInfo = context->GetPlatformInfo();
-    if (!platformInfo) return ge::GRAPH_FAILED;
-    const auto architecture = platform_ascendc::PlatformAscendC(platformInfo).GetCurNpuArch();
-    if (architecture == NpuArch::DAV_3510) {
+    if (isA5) {
         constexpr uint32_t dynamicUbBytes = 216U * 1024U;
         if (context->SetDynUBufSize(dynamicUbBytes) != ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
-    } else if (architecture != NpuArch::DAV_2201 || context->GetInputDesc(0)->GetDataType() != ge::DT_BF16) {
+    } else if (context->GetInputDesc(0)->GetDataType() != ge::DT_BF16) {
         return ge::GRAPH_FAILED;
     }
     stage.legacyTilingBytes = legacyBytes;
@@ -151,5 +152,5 @@ ge::graphStatus TilingFusedSparseAttentionOverlapV4(gert::TilingContext *context
 
 IMPL_OP_OPTILING(FusedSparseAttentionOverlapV4)
     .Tiling(TilingFusedSparseAttentionOverlapV4)
-    .TilingParse<FusedSparseAttentionOverlapCompileInfo>(TilingPrepareForFusedSparseAttentionOverlap);
+    .TilingParse<FusedSparseAttentionOverlapCompileInfo>(TilingPrepareForFusedSparseAttentionOverlapV4);
 }  // namespace optiling

@@ -11,7 +11,7 @@
 // clang-format on
 
 /*!
- * \file fused_sparse_attention_overlap_tiling.cpp
+ * \file fsa_v4_attention_tiling.cpp
  * \brief
  */
 
@@ -22,8 +22,9 @@
 #include <graph/utils/type_utils.h>
 #include "log/log.h"
 #include "register/op_def_registry.h"
-#include "../op_kernel/fused_sparse_attention_overlap_template_tiling_key.h"
-#include "fused_sparse_attention_overlap_tiling.h"
+#include "../common/fused_sparse_attention_overlap_v4_contract.h"
+#include "../op_kernel/fused_sparse_attention_overlap_v4_template_tiling_key.h"
+#include "fsa_v4_attention_tiling.h"
 
 using std::map;
 using std::pair;
@@ -214,7 +215,7 @@ void FusedSparseAttentionOverlapMlaTiling::GenTilingKey()
     // Appending the split-G bit keeps every non-split arch22 key unchanged.
     tilingKey_ =
         GET_TPL_TILING_KEY(0U, layoutQuery, layoutKV, perfMode_ == FusedSparseAttentionOverlapPerfMode::V_TEMPLATE_MODE,
-                           static_cast<uint32_t>(sfaInfo_->isA5 && sfaInfo_->gSize > 64));
+                           static_cast<uint32_t>(FsaV4::UsesSplitG(sfaInfo_->gSize, sfaInfo_->isA5)));
 
     OP_LOGI(sfaInfo_->opName, "SFA tilingKey_: %lu.", tilingKey_);
 }
@@ -384,7 +385,7 @@ void FusedSparseAttentionOverlapMlaTiling::GetWorkspaceSize()
         constexpr uint32_t D_SIZE = 576;
         auto ascendcPlatform = platform_ascendc::PlatformAscendC(sfaInfo_->platformInfo);
         uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
-        if (sfaInfo_->gSize > 64) {  // Split G when N1 exceeds 64; two adjacent Cube cores process the same s2Base
+        if (FsaV4::UsesSplitG(sfaInfo_->gSize, sfaInfo_->isA5)) {
             aicNum = aicNum >> 1;
         }
         workspaceSize_ += (S2_BASE_SIZE * D_SIZE * GetTypeSize(sfaInfo_->inputQType) * TRIPLE_BUFFER_NUM * aicNum);
@@ -445,7 +446,7 @@ ge::graphStatus FusedSparseAttentionOverlapMlaTiling::DoOpTiling(FusedSparseAtte
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus TilingFusedSparseAttentionOverlap(gert::TilingContext *context)
+ge::graphStatus BuildFsaV4AttentionTiling(gert::TilingContext *context)
 {
     FusedSparseAttentionOverlapTilingInfo sfaInfo;
     FusedSparseAttentionOverlapInfoParser sfaInfoParser(context);
@@ -462,7 +463,7 @@ ge::graphStatus TilingFusedSparseAttentionOverlap(gert::TilingContext *context)
     return tiling.DoOpTiling(&sfaInfo);
 }
 
-ge::graphStatus TilingPrepareForFusedSparseAttentionOverlap(gert::TilingParseContext *const context)
+ge::graphStatus TilingPrepareForFusedSparseAttentionOverlapV4(gert::TilingParseContext *const context)
 {
     (void)context;
     return ge::GRAPH_SUCCESS;
@@ -1076,8 +1077,10 @@ ge::graphStatus FusedSparseAttentionOverlapTilingCheck::CheckFeatureMlaNoQuantSh
                 OP_LOGE(opName_, "q_head_num(%u) must be divisible by kv_head_num(%u)", n1Size_, n2Size_),
                 return ge::GRAPH_FAILED);
 
-    OP_CHECK_IF(gSize_ < 1 || (gSize_ > 64 && gSize_ != 128),
-                OP_LOGE(opName_, "group num should be in 1 ~ 64, 128, but got %u", gSize_), return ge::GRAPH_FAILED);
+    const bool isA5 = npuArch_ == NpuArch::DAV_3510;
+    OP_CHECK_IF(!FsaV4::SupportsQueryHeads(gSize_, isA5),
+                OP_LOGE(opName_, "group num should be %s, but got %u", FsaV4::QueryHeadRange(isA5), gSize_),
+                return ge::GRAPH_FAILED);
 
     OP_CHECK_IF(qkHeadDim_ != 512, OP_LOGE(opName_, "qk_head_dim only support 512, but got %u", qkHeadDim_),
                 return ge::GRAPH_FAILED);

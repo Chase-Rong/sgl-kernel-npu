@@ -39,12 +39,6 @@ __aicore__ inline void GatherVersions(
 }
 #endif
 
-// Independent entry: the legacy execution entry's arguments retain their
-// order, followed by raw-input geometry, two [B] int64 outputs, and the
-// independent unfiltered int32 rawSelection[T,K] output at the end.
-// Host must qualify the mixed-core SyncAll launch (1..min(8, platform AICs)),
-// validate all geometry/spans/aliases, and keep source/length/output addresses
-// stable through capture. realRows is a capture-fixed scalar in this ABI.
 extern "C" __global__ __aicore__ void external_plan_prepare_fused(
     GM_ADDR keys, GM_ADDR ends, GM_ADDR owners, GM_ADDR stable, GM_ADDR logical, GM_ADDR lengths,
     GM_ADDR identity, GM_ADDR allocated, GM_ADDR payload, GM_ADDR reusable,
@@ -88,7 +82,6 @@ extern "C" __global__ __aicore__ void external_plan_prepare_fused(
         leaseTerminal, leaseOwners, leaseKeys, leaseSlots, leaseCacheable, leaseCounts,
         expected, nativeOwners, nativeRows, nativeLogical, nativeUnion, layerId};
 
-    const bool closed = lease.nativeLogical == nullptr && lease.nativeUnion == nullptr;
     auto prepared = reinterpret_cast<__gm__ int32_t *>(membership) + 3072;
 
     // Each metadata executor expands its source once, writes the unfiltered
@@ -213,7 +206,7 @@ extern "C" __global__ __aicore__ void external_plan_prepare_fused(
         const FsaA3ClosedPlan::Geometry geometry{B, T, K, W, C, Q, R, S, directoryWidth, hostTokens};
         for (uint32_t batch = GetBlockIdx(); batch < B; batch += GetBlockNum() * 2) {
             bool success = false;
-            if (closed && header == nullptr && FsaA3DirectoryDma::Ensure(inputs, geometry, batch, scratch))
+            if (header == nullptr && FsaA3DirectoryDma::Ensure(inputs, geometry, batch, scratch))
                 success = FsaA3ClosedPlan::TryPrepare(inputs, outputs, geometry, batch, scratch, true,
                     inputFormat == static_cast<uint32_t>(FsaPlannerInput::Format::Pooled) &&
                         poolSize == 4 && sourceColumns == 512);
@@ -221,14 +214,14 @@ extern "C" __global__ __aicore__ void external_plan_prepare_fused(
                 success = FsaA3ClosedPlan::InvalidateMutable(inputs, outputs, geometry, batch, scratch);
             int32_t preparation = success;
             bool prepareData = B > 1;
-            if (success && closed && B == 1) {
+            if (success && B == 1) {
                 auto mode = scratch.Small().ReinterpretCast<int32_t>();
                 FsaA3Dma::Load(mode, reinterpret_cast<__gm__ const int32_t *>(membership) +
                     2 * B + batch, 1);
                 prepareData = FsaA3ClosedPlan::Pointer(mode)[0] !=
                     (FsaPreparedPlan::kPreparedMagic | FsaPreparedPlan::kReadOnly);
             }
-            if (success && prepareData && closed &&
+            if (success && prepareData &&
                 FsaA3LeaseData::Prepare((__gm__ const int64_t *)unionKeys,
                     (__gm__ const int32_t *)unionSlots, (__gm__ const bool *)unionCache,
                     (__gm__ const bool *)unionMiss, (__gm__ const int32_t *)counts,
@@ -265,40 +258,25 @@ extern "C" __global__ __aicore__ void external_plan_prepare_fused(
     // Each LaunchPlannerPrepare invocation has its own TPipe lifetime; peak
     // scratch is the original 2*W*4 + protectedWords*4 + 256*4, not their sum.
     for (uint32_t phase = 1; phase <= 2; ++phase) {
-        if (closed) {
-            LaunchPlannerPrepare<false>(keys, ends, owners, stable, logical, lengths,
-                identity, allocated, payload, reusable, inflight, blocked, release, error,
-                rowSlots, rowMiss, rowWriter, rowCache, rowOwners, rowRequests, rowUnion,
-                unionKeys, unionSlots, unionOwners, unionMiss, unionCache, counts, overflow,
-                victims, ready, status, completion, counters, safe, membership, selectionTable,
-                selectionStatus, B, T, K, W, C, Q, R, S, hostTokens,
-                generation, mappingEpoch, plannerVersion, physicalSnapshot, rowUnionCache,
-                unionKeysCache, unionOwnersCache, unionCountCache, header, stats, namespaceTag,
-                table, columns, &lease, directoryEntries, directoryControl, directoryWidth,
-                nullptr, nullptr, true, phase,
-                inputFormat == static_cast<uint32_t>(FsaPlannerInput::Format::Pooled) &&
-                    poolSize == 4 && sourceColumns == 512, prepared);
-        } else {
-            LaunchPlannerPrepare<true>(keys, ends, owners, stable, logical, lengths,
-                identity, allocated, payload, reusable, inflight, blocked, release, error,
-                rowSlots, rowMiss, rowWriter, rowCache, rowOwners, rowRequests, rowUnion,
-                unionKeys, unionSlots, unionOwners, unionMiss, unionCache, counts, overflow,
-                victims, ready, status, completion, counters, safe, membership, selectionTable,
-                selectionStatus, B, T, K, W, C, Q, R, S, hostTokens,
-                generation, mappingEpoch, plannerVersion, physicalSnapshot, rowUnionCache,
-                unionKeysCache, unionOwnersCache, unionCountCache, header, stats, namespaceTag,
-                table, columns, &lease, directoryEntries, directoryControl, directoryWidth,
-                nullptr, nullptr, true, phase,
-                inputFormat == static_cast<uint32_t>(FsaPlannerInput::Format::Pooled) &&
-                    poolSize == 4 && sourceColumns == 512, prepared);
-        }
+        LaunchPlannerPrepare(keys, ends, owners, stable, logical, lengths,
+            identity, allocated, payload, reusable, inflight, blocked, release, error,
+            rowSlots, rowMiss, rowWriter, rowCache, rowOwners, rowRequests, rowUnion,
+            unionKeys, unionSlots, unionOwners, unionMiss, unionCache, counts, overflow,
+            victims, ready, status, completion, counters, safe, membership, selectionTable,
+            selectionStatus, B, T, K, W, C, Q, R, S, hostTokens,
+            generation, mappingEpoch, plannerVersion, physicalSnapshot, rowUnionCache,
+            unionKeysCache, unionOwnersCache, unionCountCache, header, stats, namespaceTag,
+            table, columns, &lease, directoryEntries, directoryControl, directoryWidth,
+            phase,
+            inputFormat == static_cast<uint32_t>(FsaPlannerInput::Format::Pooled) &&
+                poolSize == 4 && sourceColumns == 512, prepared);
         PipeBarrier<PIPE_ALL>();
         if (phase == 1) {
             SyncAll<false>();
             if (FsaA3Control::IsExecutor()) FsaA3Control::Flush(keys);
         }
     }
-    if (B > 1 && closed) {
+    if (B > 1) {
         PipeBarrier<PIPE_ALL>();
         if (FsaA3Control::IsExecutor()) FsaA3Control::Flush(keys);
         SyncAll<false>();

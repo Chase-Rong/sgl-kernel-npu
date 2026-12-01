@@ -1,9 +1,7 @@
 #pragma once
-#include "fused_sparse_attention_overlap_tiling.h"
+#include "fsa_v4_attention_tiling.h"
 namespace optiling {
 // CANN get_struct_tiling_info resolves user nested types by <StructName>Op.
-// ABI3 registers this payload under its operator name; V4 also needs its
-// nested-type registration without changing the ABI3 serialized definition.
 REGISTER_TILING_DATA_CLASS(FusedSparseAttentionOverlapTilingDataMlaOp, FusedSparseAttentionOverlapTilingDataMla)
 // Reserve the full prefixed payload in the generated CANN tiling metadata.
 BEGIN_TILING_DATA_DEF(FusedSparseAttentionOverlapV4TilingData)

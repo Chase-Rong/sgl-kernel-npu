@@ -21,7 +21,7 @@ void Check(const at::Tensor &t, const at::Tensor &reference, at::ScalarType dtyp
 {
     TORCH_CHECK(
         t.device() == reference.device() && t.is_contiguous() && t.scalar_type() == dtype && t.sizes().equals(shape),
-        "external_plan_prepare invalid ", name);
+        "fused Planner invalid ", name);
 }
 bool Overlap(const at::Tensor &a, const at::Tensor &b)
 {
@@ -195,33 +195,36 @@ uint32_t FusedPlannerCores(FsaPlatform::Architecture architecture, const char *s
     return static_cast<uint32_t>(std::min<int64_t>({8, (work + 1) / 2, platform->GetCoreNumAic()}));
 }
 }  // namespace
-namespace {
-void PlannerPrepareCommon(at::TensorList i, at::TensorList o, at::TensorList context, at::TensorList cache, int64_t C,
-                          int64_t R, int64_t hostTokens, int64_t namespaceTag, const at::Tensor &executionTable = {},
-                          at::TensorList lifecycle = {}, at::TensorList lease = {}, at::TensorList adapters = {},
-                          int64_t layerId = 0, at::TensorList directory = {}, at::TensorList metadata = {},
-                          int64_t mutableTail = 0, const at::Tensor &hostKv = {}, int64_t hostKvAddress = 0,
-                          const at::Tensor &selectionKv = {}, const PlannerRawInput *raw = nullptr,
-                          const at::Tensor &preparedOwners = {}, const at::Tensor &gatheredVersions = {},
-                          const at::Tensor &rawSelection = {}, const at::Tensor &submissionToken = {},
-                          bool rowOnly = false)
+void PlannerPrepareFusedRows(at::TensorList i, at::TensorList o, at::TensorList context, at::TensorList cache,
+                             const at::Tensor &executionTable, int64_t C, int64_t R, int64_t hostTokens,
+                             int64_t namespaceTag, at::TensorList lifecycle, at::TensorList lease,
+                             at::TensorList adapters, int64_t layerId, at::TensorList directory,
+                             at::TensorList metadata, int64_t mutableTail, const PlannerRawInput &raw,
+                             const at::Tensor &preparedOwners, const at::Tensor &gatheredVersions,
+                             const at::Tensor &rawSelection, const at::Tensor &submissionToken)
 {
-    TORCH_CHECK(!rowOnly || raw != nullptr, "row-only Planner requires the fused entry");
-    TORCH_CHECK(i.size() == 14 && o.size() == 23, "external_plan_prepare ABI3 requires 14 inputs and 23 outputs");
+    TORCH_CHECK(submissionToken.defined() && submissionToken.device().is_cpu() &&
+                    submissionToken.scalar_type() == at::kInt && submissionToken.dim() == 1 &&
+                    submissionToken.numel() == 1 && submissionToken.is_contiguous() &&
+                    submissionToken.data_ptr<int32_t>()[0] == 0,
+                "fused Planner submission token must be zero CPU int32[1]");
+    TORCH_CHECK(context.size() == 3 && (cache.empty() || cache.size() == 7) && namespaceTag > 0,
+                "fused Planner requires context3, optional cache7 and positive namespace");
+    TORCH_CHECK(i.size() == 14 && o.size() == 23, "fused Planner requires 14 inputs and 23 outputs");
     const auto &keys = i[0];
     TORCH_CHECK(keys.device().type() == at::DeviceType::PrivateUse1 && keys.dim() == 2 && keys.size(0) > 0 &&
                     keys.size(1) > 0 && keys.size(1) <= 2051,
-                "external_plan_prepare requires NPU physical keys [T,K]");
+                "fused Planner requires NPU physical keys [T,K]");
     c10::DeviceGuard guard(keys.device());
     auto stream = c10_npu::getCurrentNPUStream();
     TORCH_CHECK(stream.device_index() == keys.device().index(), "planner current device mismatch");
     TORCH_CHECK(i[2].dim() == 1 && o[7].dim() == 2 && i[6].dim() == 2 && o[22].dim() == 3,
-                "external_plan_prepare invalid ranks");
+                "fused Planner invalid ranks");
     int64_t T = keys.size(0), K = keys.size(1), B = i[2].numel(), W = o[7].size(1), Q = i[6].size(0), S = o[22].size(2);
     TORCH_CHECK(B > 0 && B <= 1024 && B <= T && R > 0 && R <= 6 && C > 0 && C <= 16384 && C % 128 == 0 && C >= R * K &&
                     W >= std::max<int64_t>(16, R * K) && W <= 16384 && !(W & (W - 1)) && Q > 1 && Q <= 32767 && S > K &&
                     S % 8 == 0 && T <= 6144 && T <= INT32_MAX / K && hostTokens > 0 && hostTokens < INT64_MAX,
-                "external_plan_prepare unsupported geometry (C/W<=16384, routes<=6)");
+                "fused Planner unsupported geometry (C/W<=16384, routes<=6)");
     const char *soc = aclrtGetSocName();
     const auto architecture = FsaPlatform::Resolve(soc);
     TORCH_CHECK(FsaPlatform::Supports(architecture), "external_plan Planner build does not support SoC ",
@@ -266,46 +269,29 @@ void PlannerPrepareCommon(at::TensorList i, at::TensorList o, at::TensorList con
     Check(o[20], keys, at::kShort, {T, 16400}, "membership");
     Check(o[21], keys, at::kInt, {T, C / 128}, "selection table");
     Check(o[22], keys, at::kInt, {T, 1, S}, "selection status");
-    bool cached = !cache.empty();
-    bool execution = executionTable.defined();
     uint32_t directoryWidth = 2;
     while (directoryWidth < static_cast<uint32_t>(2 * C))
         directoryWidth <<= 1;
-    if (execution) {
-        if (raw == nullptr) {
-            TORCH_CHECK(hostKvAddress > 0 && hostTokens % 128 == 0 && hostKv.defined() && hostKv.device().is_cpu() &&
-                            hostKv.is_contiguous() && hostKv.storage_offset() == 0 && hostKv.dim() == 3 &&
-                            hostKv.size(0) == hostTokens / 128 && hostKv.size(1) == 128 && hostKv.size(2) == 512 &&
-                            hostKv.element_size() == 2 &&
-                            (hostKv.scalar_type() == at::kBFloat16 || hostKv.scalar_type() == at::kHalf),
-                        "HiSparse producer requires a registered Host KV [pages,128,512]");
-            Check(selectionKv, keys, hostKv.scalar_type(), {Q * C / 128, 128, 512}, "producer selection KV");
-            for (const auto &output : o)
-                TORCH_CHECK(!Overlap(selectionKv, output), "HiSparse producer payload/output alias");
-            for (const auto &input : i)
-                TORCH_CHECK(!Overlap(selectionKv, input), "HiSparse producer payload/input alias");
-        }
-        TORCH_CHECK(directory.size() == 2, "HiSparse producer requires its resident directory");
-        Check(directory[0], keys, at::kInt, {Q, directoryWidth}, "directory entries");
-        Check(directory[1], keys, at::kLong, {Q, 8}, "directory control");
-        TORCH_CHECK(
-            executionTable.dim() == 2 && executionTable.size(1) > 0 && executionTable.size(1) <= INT32_MAX / 128,
-            "HiSparse producer invalid page table");
-        Check(executionTable, keys, at::kInt, {B, executionTable.size(1)}, "execution table");
-        for (const auto &output : o)
-            TORCH_CHECK(!Overlap(executionTable, output), "HiSparse producer table/output alias");
-        for (int index : {9, 13})
-            TORCH_CHECK(!Overlap(executionTable, i[index]), "HiSparse producer table/state alias");
-        for (const auto &tensor : cache)
-            TORCH_CHECK(!Overlap(executionTable, tensor), "HiSparse producer table/cache alias");
-    }
-    if (cached) {
+    TORCH_CHECK(directory.size() == 2, "HiSparse producer requires its resident directory");
+    Check(directory[0], keys, at::kInt, {Q, directoryWidth}, "directory entries");
+    Check(directory[1], keys, at::kLong, {Q, 8}, "directory control");
+    TORCH_CHECK(
+        executionTable.dim() == 2 && executionTable.size(1) > 0 && executionTable.size(1) <= INT32_MAX / 128,
+        "HiSparse producer invalid page table");
+    Check(executionTable, keys, at::kInt, {B, executionTable.size(1)}, "execution table");
+    for (const auto &output : o)
+        TORCH_CHECK(!Overlap(executionTable, output), "HiSparse producer table/output alias");
+    for (int index : {9, 13})
+        TORCH_CHECK(!Overlap(executionTable, i[index]), "HiSparse producer table/state alias");
+    for (const auto &tensor : cache)
+        TORCH_CHECK(!Overlap(executionTable, tensor), "HiSparse producer table/cache alias");
+    if (!cache.empty()) {
         TORCH_CHECK(context.size() == 3 && cache.size() == 7,
-                    "external_plan_prepare_cached requires context3 and cache7");
+                    "fused Planner cache requires context3 and cache7");
         for (const auto &tensor : context)
             Check(tensor, keys, at::kLong, {Q}, "topology context");
         TORCH_CHECK(cache[0].dim() == 2 && cache[2].dim() == 2 && cache[0].size(0) >= T && cache[2].size(0) >= B,
-                    "external_plan_prepare_cached insufficient workspace capacity");
+                    "fused Planner cache insufficient workspace capacity");
         int64_t tokenCapacity = cache[0].size(0);
         int64_t requestCapacity = cache[2].size(0);
         Check(cache[0], keys, at::kLong, {tokenCapacity, K}, "physical snapshot");
@@ -341,11 +327,8 @@ void PlannerPrepareCommon(at::TensorList i, at::TensorList o, at::TensorList con
         for (size_t p = 0; p < n; ++p)
             TORCH_CHECK(!Overlap(o[n], o[p]), "planner output alias");
     }
-    if (raw) {
-        TORCH_CHECK(execution, "fused Planner requires the execution table");
-        CheckFusedInputs(i, o, context, cache, executionTable, lifecycle, lease, adapters, directory, metadata,
-                         mutableTail, layerId, *raw, preparedOwners, gatheredVersions, rawSelection, B, T, K, Q, C, W);
-    }
+    CheckFusedInputs(i, o, context, cache, executionTable, lifecycle, lease, adapters, directory, metadata,
+                     mutableTail, layerId, raw, preparedOwners, gatheredVersions, rawSelection, B, T, K, Q, C, W);
     // Capture only raw addresses and scalar geometry. Python/Graph owns every
     // reservation; allocator stream records cover an immediate eager caller.
     std::array<void *, 86> p{};
@@ -357,201 +340,86 @@ void PlannerPrepareCommon(at::TensorList i, at::TensorList o, at::TensorList con
         p[14 + n] = o[n].data_ptr();
         c10_npu::NPUCachingAllocator::recordStream(o[n].storage().data_ptr(), stream);
     }
-    if (cached || execution) {
-        for (size_t index = 0; index < context.size(); ++index) {
-            p[37 + index] = context[index].data_ptr();
-            c10_npu::NPUCachingAllocator::recordStream(context[index].storage().data_ptr(), stream);
-        }
-        for (size_t index = 0; index < cache.size(); ++index) {
-            p[40 + index] = cache[index].data_ptr();
-            c10_npu::NPUCachingAllocator::recordStream(cache[index].storage().data_ptr(), stream);
-        }
+    for (size_t index = 0; index < context.size(); ++index) {
+        p[37 + index] = context[index].data_ptr();
+        c10_npu::NPUCachingAllocator::recordStream(context[index].storage().data_ptr(), stream);
     }
-    if (execution) {
-        TORCH_CHECK(lifecycle.size() == 13 && lease.size() == 11 && adapters.size() == 5,
-                    "HiSparse producer requires validated lifecycle13, lease11, adapters5");
-        for (size_t index = 0; index < 8; ++index) {
-            p[47 + index] = lifecycle[4 + index].data_ptr();
-            c10_npu::NPUCachingAllocator::recordStream(lifecycle[4 + index].storage().data_ptr(), stream);
-        }
-        for (size_t index = 0; index < lease.size(); ++index) {
-            p[55 + index] = lease[index].data_ptr();
-            c10_npu::NPUCachingAllocator::recordStream(lease[index].storage().data_ptr(), stream);
-        }
-        for (size_t index = 0; index < adapters.size(); ++index) {
-            p[66 + index] = adapters[index].data_ptr();
-            c10_npu::NPUCachingAllocator::recordStream(adapters[index].storage().data_ptr(), stream);
-        }
-        if (rowOnly) p[69] = p[70] = nullptr;
-        for (size_t index = 0; index < directory.size(); ++index) {
-            p[71 + index] = directory[index].data_ptr();
-            c10_npu::NPUCachingAllocator::recordStream(directory[index].storage().data_ptr(), stream);
-        }
-        if (!metadata.empty()) {
-            for (size_t index = 0; index < metadata.size(); ++index) {
-                p[73 + index] = metadata[index].data_ptr();
-                c10_npu::NPUCachingAllocator::recordStream(metadata[index].storage().data_ptr(), stream);
-            }
-            for (size_t bank = 0; bank < 4; ++bank) {
-                p[78 + bank] = lifecycle[bank].data_ptr();
-                if (raw) c10_npu::NPUCachingAllocator::recordStream(lifecycle[bank].storage().data_ptr(), stream);
-            }
-        }
+    for (size_t index = 0; index < cache.size(); ++index) {
+        p[40 + index] = cache[index].data_ptr();
+        c10_npu::NPUCachingAllocator::recordStream(cache[index].storage().data_ptr(), stream);
     }
-    if (raw) {
-        if (raw->query_lengths.defined()) {
-            p[82] = raw->input_format == 0 ? raw->query_lengths.data_ptr() : nullptr;
-            c10_npu::NPUCachingAllocator::recordStream(raw->query_lengths.storage().data_ptr(), stream);
-        }
-        p[83] = preparedOwners.data_ptr();
-        p[84] = gatheredVersions.data_ptr();
-        p[85] = rawSelection.data_ptr();
-        c10_npu::NPUCachingAllocator::recordStream(preparedOwners.storage().data_ptr(), stream);
-        c10_npu::NPUCachingAllocator::recordStream(gatheredVersions.storage().data_ptr(), stream);
-        c10_npu::NPUCachingAllocator::recordStream(rawSelection.storage().data_ptr(), stream);
+    for (size_t index = 0; index < 8; ++index) {
+        p[47 + index] = lifecycle[4 + index].data_ptr();
+        c10_npu::NPUCachingAllocator::recordStream(lifecycle[4 + index].storage().data_ptr(), stream);
     }
+    for (size_t index = 0; index < lease.size(); ++index) {
+        p[55 + index] = lease[index].data_ptr();
+        c10_npu::NPUCachingAllocator::recordStream(lease[index].storage().data_ptr(), stream);
+    }
+    for (size_t index = 0; index < adapters.size(); ++index) {
+        p[66 + index] = adapters[index].data_ptr();
+        c10_npu::NPUCachingAllocator::recordStream(adapters[index].storage().data_ptr(), stream);
+    }
+    p[69] = p[70] = nullptr;
+    for (size_t index = 0; index < directory.size(); ++index) {
+        p[71 + index] = directory[index].data_ptr();
+        c10_npu::NPUCachingAllocator::recordStream(directory[index].storage().data_ptr(), stream);
+    }
+    for (size_t index = 0; index < metadata.size(); ++index) {
+        p[73 + index] = metadata[index].data_ptr();
+        c10_npu::NPUCachingAllocator::recordStream(metadata[index].storage().data_ptr(), stream);
+    }
+    for (size_t bank = 0; bank < 4; ++bank) {
+        p[78 + bank] = lifecycle[bank].data_ptr();
+        c10_npu::NPUCachingAllocator::recordStream(lifecycle[bank].storage().data_ptr(), stream);
+    }
+    if (raw.query_lengths.defined()) {
+        p[82] = raw.input_format == 0 ? raw.query_lengths.data_ptr() : nullptr;
+        c10_npu::NPUCachingAllocator::recordStream(raw.query_lengths.storage().data_ptr(), stream);
+    }
+    p[83] = preparedOwners.data_ptr();
+    p[84] = gatheredVersions.data_ptr();
+    p[85] = rawSelection.data_ptr();
+    c10_npu::NPUCachingAllocator::recordStream(preparedOwners.storage().data_ptr(), stream);
+    c10_npu::NPUCachingAllocator::recordStream(gatheredVersions.storage().data_ptr(), stream);
+    c10_npu::NPUCachingAllocator::recordStream(rawSelection.storage().data_ptr(), stream);
+    c10_npu::NPUCachingAllocator::recordStream(executionTable.storage().data_ptr(), stream);
+
     void *rawStream = stream.stream(false);
-    void *tableAddress = execution ? executionTable.data_ptr() : nullptr;
-    uint32_t tableColumns = execution ? executionTable.size(1) : 0;
-    const bool builtin = !metadata.empty();
-    uint32_t positionBytes = builtin && metadata[2].numel() != 0 ? metadata[2].element_size() : 0;
-    uint32_t layers = builtin ? lifecycle[0].size(0) : 0;
-    int64_t tableStride = builtin ? metadata[1].stride(0) : 0;
-    int64_t columnStride = builtin ? metadata[1].stride(1) : 0;
-    if (execution) c10_npu::NPUCachingAllocator::recordStream(executionTable.storage().data_ptr(), stream);
-    void *hostAddress =
-        execution && raw == nullptr ? reinterpret_cast<void *>(static_cast<uintptr_t>(hostKvAddress)) : nullptr;
-    void *selectionAddress = execution && raw == nullptr ? selectionKv.data_ptr() : nullptr;
-    uint32_t elementBytes = execution && raw == nullptr ? hostKv.element_size() : 0;
-    uint32_t headSize = execution && raw == nullptr ? hostKv.size(2) : 0;
-    if (execution && raw == nullptr)
-        c10_npu::NPUCachingAllocator::recordStream(selectionKv.storage().data_ptr(), stream);
-    const bool fused = raw != nullptr;
-    const uint32_t inputFormat = fused ? raw->input_format : 0;
-    const uint32_t poolSize = fused ? raw->pool_size : 0;
-    const uint32_t sourceColumns = fused ? metadata[0].size(1) : 0;
-    const uint32_t realRows = fused ? raw->real_rows : 0;
-    const int64_t sourceRowStride = fused ? metadata[0].stride(0) : 0;
-    const int64_t sourceColumnStride = fused ? metadata[0].stride(1) : 0;
-    const int64_t queryLengthStride = fused && raw->query_lengths.defined() ? raw->query_lengths.stride(0) : 0;
-    const uint32_t shortSequenceThreshold = fused ? raw->short_sequence_threshold : 0;
-    uint32_t cores = fused ? FusedPlannerCores(architecture, soc, B, T) : std::min<int64_t>(8, (B + 1) / 2);
+    void *tableAddress = executionTable.data_ptr();
+    const uint32_t tableColumns = executionTable.size(1);
+    const uint32_t positionBytes = metadata[2].numel() != 0 ? metadata[2].element_size() : 0;
+    const uint32_t layers = lifecycle[0].size(0);
+    const int64_t tableStride = metadata[1].stride(0);
+    const int64_t columnStride = metadata[1].stride(1);
+    const uint32_t inputFormat = raw.input_format;
+    const uint32_t poolSize = raw.pool_size;
+    const uint32_t sourceColumns = metadata[0].size(1);
+    const uint32_t realRows = raw.real_rows;
+    const int64_t sourceRowStride = metadata[0].stride(0);
+    const int64_t sourceColumnStride = metadata[0].stride(1);
+    const int64_t queryLengthStride = raw.query_lengths.defined() ? raw.query_lengths.stride(0) : 0;
+    const uint32_t shortSequenceThreshold = raw.short_sequence_threshold;
+    const uint32_t cores = FusedPlannerCores(architecture, soc, B, T);
     auto launch = [=]() -> int {
-        int32_t *submitted = submissionToken.defined() ? submissionToken.data_ptr<int32_t>() : nullptr;
-        auto dispatch = [&](auto configured, auto... topology) {
-            return configured(cores, rawStream, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10],
-                              p[11], p[12], p[13], p[14], p[15], p[16], p[17], p[18], p[19], p[20], p[21], p[22], p[23],
-                              p[24], p[25], p[26], p[27], p[28], p[29], p[30], p[31], p[32], p[33], p[34], p[35], p[36],
-                              static_cast<uint32_t>(B), static_cast<uint32_t>(T), static_cast<uint32_t>(K),
-                              static_cast<uint32_t>(W), static_cast<uint32_t>(C), static_cast<uint32_t>(Q),
-                              static_cast<uint32_t>(R), static_cast<uint32_t>(S), hostTokens, topology...);
-        };
-        auto execute = [&](auto configured, auto... rawArguments) {
-            return dispatch(configured, p[37], p[38], p[39], p[40], p[41], p[42], p[43], p[44], p[45], p[46],
-                            namespaceTag, tableAddress, tableColumns, p[47], p[48], p[49], p[50], p[51], p[52], p[53],
-                            p[54], p[55], p[56], p[57], p[58], p[59], p[60], p[61], p[62], p[63], p[64], p[65], p[66],
-                            p[67], p[68], p[69], p[70], layerId, p[71], p[72], directoryWidth, p[73], p[74],
-                            positionBytes ? p[75] : nullptr, p[76], p[77], p[78], p[79], p[80], p[81], positionBytes,
-                            static_cast<uint32_t>(mutableTail), layers, tableStride, columnStride, rawArguments...);
-        };
-        auto status =
-            fused ? execute(external_plan_fused_configured, p[82], p[83], p[84], inputFormat, poolSize, sourceColumns,
-                            realRows, sourceRowStride, sourceColumnStride, queryLengthStride, shortSequenceThreshold,
-                            p[85])
-            : execution
-                ? dispatch(external_plan_execution_configured, p[37], p[38], p[39], p[40], p[41], p[42], p[43], p[44],
-                           p[45], p[46], namespaceTag, tableAddress, tableColumns, p[47], p[48], p[49], p[50], p[51],
-                           p[52], p[53], p[54], p[55], p[56], p[57], p[58], p[59], p[60], p[61], p[62], p[63], p[64],
-                           p[65], p[66], p[67], p[68], p[69], p[70], layerId, p[71], p[72], directoryWidth, p[73],
-                           p[74], positionBytes ? p[75] : nullptr, p[76], p[77], p[78], p[79], p[80], p[81],
-                           positionBytes, static_cast<uint32_t>(mutableTail), layers, tableStride, columnStride,
-                           hostAddress, selectionAddress, hostTokens / 128, elementBytes, headSize)
-            : cached ? dispatch(external_plan_cached_configured, p[37], p[38], p[39], p[40], p[41], p[42], p[43], p[44],
-                                p[45], p[46], namespaceTag)
-                     : dispatch(external_plan_configured);
-        TORCH_CHECK(status == 0, "external_plan_prepare enqueue failed: ", status);
-        if (submitted != nullptr) *submitted = 1;
+        int32_t *submitted = submissionToken.data_ptr<int32_t>();
+        auto status = external_plan_fused_configured(
+            cores, rawStream, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12],
+            p[13], p[14], p[15], p[16], p[17], p[18], p[19], p[20], p[21], p[22], p[23], p[24], p[25], p[26],
+            p[27], p[28], p[29], p[30], p[31], p[32], p[33], p[34], p[35], p[36], static_cast<uint32_t>(B),
+            static_cast<uint32_t>(T), static_cast<uint32_t>(K), static_cast<uint32_t>(W), static_cast<uint32_t>(C),
+            static_cast<uint32_t>(Q), static_cast<uint32_t>(R), static_cast<uint32_t>(S), hostTokens, p[37], p[38],
+            p[39], p[40], p[41], p[42], p[43], p[44], p[45], p[46], namespaceTag, tableAddress, tableColumns,
+            p[47], p[48], p[49], p[50], p[51], p[52], p[53], p[54], p[55], p[56], p[57], p[58], p[59], p[60],
+            p[61], p[62], p[63], p[64], p[65], p[66], p[67], p[68], p[69], p[70], layerId, p[71], p[72],
+            directoryWidth, p[73], p[74], positionBytes ? p[75] : nullptr, p[76], p[77], p[78], p[79], p[80],
+            p[81], positionBytes, static_cast<uint32_t>(mutableTail), layers, tableStride, columnStride, p[82],
+            p[83], p[84], inputFormat, poolSize, sourceColumns, realRows, sourceRowStride, sourceColumnStride,
+            queryLengthStride, shortSequenceThreshold, p[85]);
+        TORCH_CHECK(status == 0, "fused Planner enqueue failed: ", status);
+        *submitted = 1;
         return status;
     };
-    at_npu::native::OpCommand::RunOpApi(fused ? "hisparse_plan_prepare_fused"
-                                        : execution
-                                            ? "hisparse_plan_prepare_execution"
-                                            : (cached ? "external_plan_prepare_cached" : "external_plan_prepare"),
-                                        launch);
-}
-}  // namespace
-void PlannerPrepare(at::TensorList inputs, at::TensorList outputs, int64_t capacity, int64_t maxRoutes,
-                    int64_t hostTokens, int64_t abi)
-{
-    TORCH_CHECK(abi == 3, "external_plan_prepare requires ABI3");
-    PlannerPrepareCommon(inputs, outputs, {}, {}, capacity, maxRoutes, hostTokens, 0);
-}
-void PlannerPrepareCached(at::TensorList inputs, at::TensorList outputs, at::TensorList context, at::TensorList cache,
-                          int64_t capacity, int64_t maxRoutes, int64_t hostTokens, int64_t namespaceTag, int64_t abi)
-{
-    TORCH_CHECK(abi == 1 && context.size() == 3 && cache.size() == 7 && namespaceTag > 0,
-                "external_plan_prepare_cached ABI1 requires context3, cache7 and a positive namespace");
-    PlannerPrepareCommon(inputs, outputs, context, cache, capacity, maxRoutes, hostTokens, namespaceTag);
-}
-void PlannerPrepareExecution(at::TensorList inputs, at::TensorList outputs, at::TensorList context,
-                             at::TensorList cache, const at::Tensor &table, int64_t capacity, int64_t routes,
-                             int64_t hostTokens, int64_t namespaceTag, at::TensorList lifecycle, at::TensorList lease,
-                             at::TensorList adapters, int64_t layerId, at::TensorList directory,
-                             const at::Tensor &hostKv, int64_t hostKvAddress, at::Tensor &selectionKv,
-                             at::TensorList metadata, int64_t mutableTail)
-{
-    TORCH_CHECK(context.size() == 3 && (cache.empty() || cache.size() == 7) && namespaceTag > 0,
-                "HiSparse producer requires context3, optional cache7 and positive namespace");
-    PlannerPrepareCommon(inputs, outputs, context, cache, capacity, routes, hostTokens, namespaceTag, table, lifecycle,
-                         lease, adapters, layerId, directory, metadata, mutableTail, hostKv, hostKvAddress,
-                         selectionKv);
-}
-namespace {
-void PlannerPrepareFusedCommon(at::TensorList inputs, at::TensorList outputs, at::TensorList context,
-                               at::TensorList cache, const at::Tensor &table, int64_t capacity, int64_t routes,
-                               int64_t hostTokens, int64_t namespaceTag, at::TensorList lifecycle, at::TensorList lease,
-                               at::TensorList adapters, int64_t layerId, at::TensorList directory,
-                               at::TensorList metadata, int64_t mutableTail, const PlannerRawInput &raw,
-                               const at::Tensor &preparedOwners, const at::Tensor &gatheredVersions,
-                               const at::Tensor &rawSelection, const at::Tensor &submissionToken, bool rowOnly)
-{
-    if (submissionToken.defined()) {
-        TORCH_CHECK(submissionToken.device().is_cpu() && submissionToken.scalar_type() == at::kInt &&
-                        submissionToken.dim() == 1 && submissionToken.numel() == 1 && submissionToken.is_contiguous() &&
-                        submissionToken.data_ptr<int32_t>()[0] == 0,
-                    "fused Planner submission token must be zero CPU int32[1]");
-    }
-    TORCH_CHECK(context.size() == 3 && (cache.empty() || cache.size() == 7) && namespaceTag > 0,
-                "fused Planner requires context3, optional cache7 and positive namespace");
-    PlannerPrepareCommon(inputs, outputs, context, cache, capacity, routes, hostTokens, namespaceTag, table, lifecycle,
-                         lease, adapters, layerId, directory, metadata, mutableTail, {}, 0, {}, &raw, preparedOwners,
-                         gatheredVersions, rawSelection, submissionToken, rowOnly);
-}
-}  // namespace
-
-void PlannerPrepareFused(at::TensorList inputs, at::TensorList outputs, at::TensorList context, at::TensorList cache,
-                         const at::Tensor &table, int64_t capacity, int64_t routes, int64_t hostTokens,
-                         int64_t namespaceTag, at::TensorList lifecycle, at::TensorList lease, at::TensorList adapters,
-                         int64_t layerId, at::TensorList directory, at::TensorList metadata, int64_t mutableTail,
-                         const PlannerRawInput &raw, const at::Tensor &preparedOwners,
-                         const at::Tensor &gatheredVersions, const at::Tensor &rawSelection,
-                         const at::Tensor &submissionToken)
-{
-    PlannerPrepareFusedCommon(inputs, outputs, context, cache, table, capacity, routes, hostTokens, namespaceTag,
-                              lifecycle, lease, adapters, layerId, directory, metadata, mutableTail, raw,
-                              preparedOwners, gatheredVersions, rawSelection, submissionToken, false);
-}
-
-void PlannerPrepareFusedRows(at::TensorList inputs, at::TensorList outputs, at::TensorList context,
-                             at::TensorList cache, const at::Tensor &table, int64_t capacity, int64_t routes,
-                             int64_t hostTokens, int64_t namespaceTag, at::TensorList lifecycle, at::TensorList lease,
-                             at::TensorList adapters, int64_t layerId, at::TensorList directory,
-                             at::TensorList metadata, int64_t mutableTail, const PlannerRawInput &raw,
-                             const at::Tensor &preparedOwners, const at::Tensor &gatheredVersions,
-                             const at::Tensor &rawSelection, const at::Tensor &submissionToken)
-{
-    PlannerPrepareFusedCommon(inputs, outputs, context, cache, table, capacity, routes, hostTokens, namespaceTag,
-                              lifecycle, lease, adapters, layerId, directory, metadata, mutableTail, raw,
-                              preparedOwners, gatheredVersions, rawSelection, submissionToken, true);
+    at_npu::native::OpCommand::RunOpApi("hisparse_plan_prepare_fused", launch);
 }
 }  // namespace sglang::npu_kernel

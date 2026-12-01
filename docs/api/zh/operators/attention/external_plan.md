@@ -20,7 +20,9 @@ python -m pip install --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
 
 ## external planner 与 V4 注意力
 
-`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` 在当前流上执行元数据规划及 V4 注意力。输入 Query 和返回的注意力结果均为连续的 TND 张量，形状为 `[rows, heads, 512]`，RoPE 维度为 0。每个 rank 使用一个 KV 头。MLA tiling 按输入张量的本地 Query 头数分块，接受 1 至 64 或 128 个本地头。一个 KV 页包含 128 个 token。TopK 最大为 2051，每个请求最多支持六条查询路由。常驻容量和请求并集的宽度均须覆盖 `routes * TopK`。
+`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` 在当前流上执行元数据规划及 V4 注意力。输入 Query 和返回的注意力结果均为连续的 TND 张量，形状为 `[rows, heads, 512]`，RoPE 维度为 0。MLA tiling 按本地 Query 头数分块。形状校验允许 A3 的本地 Query 头数为 1–128，A5 为 1–64 或 128；仅 A5 的 128 头规格使用 split-G。KV 固定为单头，每页包含 128 个 token。TopK 最大为 2051，每个请求最多支持六条查询路由。常驻容量和请求并集的宽度均须覆盖 `routes * TopK`。
+
+三阶段接口不再接收 `abi_version` 参数，SGLang 调用方和算子 wheel 需要配套更新。本版本不再注册旧的独立 Planner 和输入 Adapter。
 
 调用方提供规划输入和输出、请求及层状态、租约和适配缓冲区、主机张量和已注册的设备地址、NPU 常驻张量、页表，以及起始地址按 64 字节对齐的连续 NPU 字节工作区。算子返回注意力结果，同时更新 Torch schema 标注为可变的缓冲区。提交前会检查形状、数据类型及内存重叠。主机注册和所有相关缓冲区须保留到流及图回放完成。当前 token 异步回写时，可通过最后一个参数传入就绪事件。默认值 0 使用流上的先后顺序。
 
