@@ -14,14 +14,9 @@ ENTRY_NAMES = (
     "resident_union_snapshot",
     "resident_acquire",
     "resident_complete",
-    "resident_union_publish",
-    "resident_union_publish_directory",
     "resident_prepare",
     "resident_prepare_gather",
-    "shared_adapter_preflight",
-    "shared_adapter_inputs",
     "shared_adapter_complete",
-    "shared_checked_resident_complete",
 )
 
 

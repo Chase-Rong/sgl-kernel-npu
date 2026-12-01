@@ -66,9 +66,7 @@ static uint32_t ExternalPlanLaunch(uint32_t blocks, void *stream, const void *ar
     constexpr uint32_t alignment = 16U * 1024U;
     static_assert(ubUpperBound + systemReserve + minimumDCache == 256U * 1024U);
     const uint64_t protectedWords = uint64_t(C) + K <= 16384U ? uint64_t(C) + K : C;
-    const uint64_t hashBytes = 2ULL * W * 4ULL < 17408ULL ? 17408ULL : 2ULL * W * 4ULL;
-    const bool fused = std::string(name).find("external_plan_prepare_fused_") == 0;
-    const uint64_t used = (fused ? 2ULL * W * 4ULL : hashBytes) + protectedWords * 4ULL + 256ULL * 4ULL;
+    const uint64_t used = 2ULL * W * 4ULL + protectedWords * 4ULL + 256ULL * 4ULL;
     const uint64_t configured = (used + alignment - 1U) / alignment * alignment;
     if (configured > ubUpperBound) return 1U;
     return sglang::npu_kernel::LaunchConfigured(plannerBinary, sizeof(plannerBinary), blocks, stream,
@@ -80,25 +78,16 @@ static uint32_t ExternalPlanLaunch(uint32_t blocks, void *stream, const void *ar
 
 def prepare(build, destination):
     stub = (build / "auto_gen/fsa_planner_kernel/host_stub.cpp").read_text()
-    functions = [
-        configured_function(stub, name, configured_name)
-        for name, configured_name in (
-            ("external_plan_prepare", "external_plan_configured"),
-            ("external_plan_prepare_cached", "external_plan_cached_configured"),
-            ("external_plan_prepare_execution", "external_plan_execution_configured"),
-            ("external_plan_prepare_fused", "external_plan_fused_configured"),
-        )
-    ]
+    function = configured_function(
+        stub, "external_plan_prepare_fused", "external_plan_fused_configured"
+    )
     binary = (build / "fsa_planner_kernel_merge_obj_dir/device.o").read_bytes()
     if not binary.startswith(b"\x7fELF"):
         raise ValueError("expected independently built planner ELF")
     destination.mkdir(parents=True, exist_ok=True)
     (destination / "configured_planner.h").write_text(
         "#pragma once\n#include <cstdint>\n"
-        + "\n".join(
-            function[: function.index("{")].strip() + ";" for function in functions
-        )
-        + "\n"
+        + function[: function.index("{")].strip() + ";\n"
     )
     payload = ",\n".join(
         ",".join(map(str, binary[i : i + 32])) for i in range(0, len(binary), 32)
@@ -112,7 +101,7 @@ def prepare(build, destination):
         + payload
         + "\n};\n"
         + SHARED_LAUNCH
-        + "\n".join(functions)
+        + function
         + "\n"
     )
 

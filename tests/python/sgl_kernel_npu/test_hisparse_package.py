@@ -33,7 +33,9 @@ def test_stage_attention_project(tmp_path):
         check=True,
     )
     for path in (
-        "abi/fused_sparse_attention_overlap_v4_abi.h",
+        "common/fused_sparse_attention_overlap_v4_contract.h",
+        "op_host/fsa_v4_attention_tiling.cpp",
+        "op_host/fsa_v4_attention_tiling.h",
         "op_host/fused_sparse_attention_overlap_v4_def.cpp",
         "op_kernel/fused_sparse_attention_overlap_v4.cpp",
         "op_kernel/native/fsa/fsa_consumer_stages.h",

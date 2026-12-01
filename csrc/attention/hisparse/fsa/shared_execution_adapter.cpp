@@ -63,88 +63,6 @@ std::array<void *, Count> Record(at::TensorList tensors, const c10_npu::NPUStrea
     return pointers;
 }
 
-void CheckGeometry(int64_t batches, int64_t rows, int64_t topk, int64_t requests)
-{
-    TORCH_CHECK(batches > 0 && batches <= 1024 && rows >= batches && rows <= 6144 && topk > 0 && topk <= 2051 &&
-                    requests > 0 && requests <= 32767,
-                "HiSparse shared adapter geometry outside supported limits");
-}
-}  // namespace
-
-void SharedAdapterPreflight(at::TensorList inputs, at::TensorList outputs, int64_t max_routes, int64_t abi)
-{
-    TORCH_CHECK(inputs.size() == 5 && outputs.size() == 2, "HiSparse preflight expects 5 inputs/2 outputs");
-    const auto &keys = inputs[0];
-    CheckInput(keys, abi);
-    TORCH_CHECK(keys.dim() == 2 && inputs[1].dim() == 1 && inputs[3].dim() == 1,
-                "HiSparse preflight requires keys[T,K], ends[B], generation[Q]");
-    const auto rows = keys.size(0), topk = keys.size(1), batches = inputs[1].numel(), requests = inputs[3].numel();
-    CheckGeometry(batches, rows, topk, requests);
-    TORCH_CHECK(max_routes > 0 && max_routes <= 6, "HiSparse preflight routes outside supported limits");
-    Check(keys, keys, at::kLong, {rows, topk});
-    Check(inputs[1], keys, at::kInt, {batches});
-    Check(inputs[2], keys, at::kLong, {batches});
-    Check(inputs[3], keys, at::kLong, {requests});
-    Check(inputs[4], keys, at::kInt, {});
-    for (const auto &output : outputs)
-        Check(output, keys, at::kLong, {batches});
-    CheckAliases(inputs, outputs, {4});
-    c10::DeviceGuard guard(keys.device());
-    const auto stream = c10_npu::getCurrentNPUStream();
-    const auto source = Record<5>(inputs, stream);
-    const auto destination = Record<2>(outputs, stream);
-    void *rawStream = stream.stream(false);
-    uint32_t blocks = std::min<int64_t>(8, (batches + 1) / 2);
-    auto launch = [=]() -> int {
-        auto result = shared_adapter_preflight_configured(blocks, rawStream, source[0], source[1], source[2], source[3],
-                                                          source[4], destination[0], destination[1], batches, rows,
-                                                          topk, requests, max_routes);
-        TORCH_CHECK(result == 0, "HiSparse preflight enqueue failed: ", result);
-        return result;
-    };
-    at_npu::native::OpCommand::RunOpApi("shared_adapter_preflight", launch);
-}
-
-void SharedAdapterInputs(at::TensorList inputs, at::TensorList outputs, int64_t instance, int64_t layer, int64_t abi)
-{
-    TORCH_CHECK(inputs.size() == 9 && outputs.size() == 5, "HiSparse inputs adapter expects 9 inputs/5 outputs");
-    const auto &owners = inputs[0];
-    CheckInput(owners, abi);
-    TORCH_CHECK(owners.dim() == 1 && inputs[2].dim() == 3 && inputs[2].size(1) == 1 && inputs[4].dim() == 1,
-                "HiSparse inputs adapter requires owners[B], logical[T,1,K], active[Q]");
-    const auto batches = owners.numel(), rows = inputs[2].size(0), topk = inputs[2].size(2),
-               requests = inputs[4].numel();
-    CheckGeometry(batches, rows, topk, requests);
-    Check(owners, owners, at::kLong, {batches});
-    Check(inputs[1], owners, at::kInt, {rows});
-    Check(inputs[2], owners, at::kInt, {rows, 1, topk});
-    Check(inputs[3], owners, at::kInt, {rows, topk});
-    Check(inputs[4], owners, at::kBool, {requests});
-    for (size_t index = 5; index < 9; ++index)
-        Check(inputs[index], owners, at::kLong, {requests});
-    Check(outputs[0], owners, at::kLong, {batches, 9});
-    Check(outputs[1], owners, at::kLong, {batches});
-    Check(outputs[2], owners, at::kInt, {rows});
-    Check(outputs[3], owners, at::kInt, {rows, 1, topk});
-    Check(outputs[4], owners, at::kInt, {rows, topk});
-    CheckAliases(inputs, outputs, {});
-    c10::DeviceGuard guard(owners.device());
-    const auto stream = c10_npu::getCurrentNPUStream();
-    const auto source = Record<9>(inputs, stream);
-    const auto destination = Record<5>(outputs, stream);
-    void *rawStream = stream.stream(false);
-    uint32_t blocks = std::min<int64_t>(8, (rows * topk + 511) / 512);
-    auto launch = [=]() -> int {
-        auto result = shared_adapter_inputs_configured(blocks, rawStream, source[0], source[1], source[2], source[3],
-                                                       source[4], source[5], source[6], source[7], source[8],
-                                                       destination[0], destination[1], destination[2], destination[3],
-                                                       destination[4], batches, rows, topk, requests, instance, layer);
-        TORCH_CHECK(result == 0, "HiSparse inputs adapter enqueue failed: ", result);
-        return result;
-    };
-    at_npu::native::OpCommand::RunOpApi("shared_adapter_inputs", launch);
-}
-
 void ValidateSharedAdapterComplete(at::TensorList inputs, const at::Tensor &success, int64_t abi)
 {
     TORCH_CHECK(inputs.size() == 14, "HiSparse completion adapter expects 14 inputs");
@@ -175,6 +93,7 @@ void ValidateSharedAdapterComplete(at::TensorList inputs, const at::Tensor &succ
     std::array<at::Tensor, 1> outputs{success};
     CheckAliases(inputs, outputs, {11, 12, 13});
 }
+}  // namespace
 
 void SharedAdapterComplete(at::TensorList inputs, const at::Tensor &success, int64_t abi)
 {

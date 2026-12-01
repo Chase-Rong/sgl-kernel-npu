@@ -20,7 +20,9 @@ Import the package before NPU initialization to register the bundled V4 vendor. 
 
 ## External planner and V4 attention
 
-`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` runs a metadata planner and the V4 attention consumer on the current stream. Query and result are contiguous TND tensors shaped `[rows, heads, 512]` with zero RoPE width. Each rank uses one KV head. The MLA tiler sizes the work from the query tensor's local head count and accepts 1 through 64 or 128 local heads. KV uses 128-token pages. TopK is at most 2051, with up to six query routes per request. Both the resident capacity and the union width must cover `routes * TopK`.
+`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` runs a metadata planner and the V4 attention consumer on the current stream. Query and result are contiguous TND tensors shaped `[rows, heads, 512]` with zero RoPE width. The MLA tiler sizes work from the local query head count. The shape checks accept 1–128 local query heads on A3 and 1–64 or 128 on A5. Only A5 with 128 heads uses split-G. KV has one head and uses 128-token pages. TopK is at most 2051, with up to six query routes per request. Both the resident capacity and the union width must cover `routes * TopK`.
+
+The three-stage call no longer takes an `abi_version` argument. Use a matching SGLang caller and kernel wheel. The retired standalone planner and input adapter registrations are not available in this wheel.
 
 The caller supplies planner inputs and outputs, request and layer state, lease and adapter buffers, the host tensor and its registered device address, the NPU resident tensor, the block table and a contiguous 64-byte-aligned NPU byte workspace. The call returns the attention tensor and updates the buffers declared mutable in the Torch schema. The runtime checks each tensor's shape, dtype and aliasing before enqueue. Keep payloads, buffers and registrations live until stream work and graph replays finish. With an asynchronous current-token writeback, pass its readiness event as the last argument. The default event value of zero uses stream ordering.
 

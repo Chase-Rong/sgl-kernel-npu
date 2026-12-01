@@ -11,11 +11,11 @@
 // clang-format on
 
 /*!
- * \file fused_sparse_attention_overlap_tiling.h
+ * \file fsa_v4_attention_tiling.h
  * \brief
  */
-#ifndef FUSED_SPARSE_ATTENTION_OVERLAP_TILING_H
-#define FUSED_SPARSE_ATTENTION_OVERLAP_TILING_H
+#ifndef FSA_V4_ATTENTION_TILING_H
+#define FSA_V4_ATTENTION_TILING_H
 
 #include <limits>
 #include <map>
@@ -28,7 +28,6 @@
 #include "platform/soc_spec.h"
 
 namespace optiling {
-// Shared by the ABI3 and V4 TilingParse registrations.
 struct FusedSparseAttentionOverlapCompileInfo {
     int64_t core_num;
 };
@@ -532,4 +531,4 @@ public:
     gert::Shape queryRopeShape_{};
 };
 }  // namespace optiling
-#endif  // FUSED_SPARSE_ATTENTION_OVERLAP_TILING_H
+#endif  // FSA_V4_ATTENTION_TILING_H

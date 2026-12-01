@@ -59,7 +59,7 @@ def main():
     if not required.is_file():
         raise FileNotFoundError(required)
     shutil.copytree(template, a.output)
-    for folder in ("op_host", "op_kernel", "abi"):
+    for folder in ("op_host", "op_kernel", "common"):
         shutil.copytree(a.source / folder, a.output / folder, dirs_exist_ok=True)
     sparse_kernel = a.source.parents[1] / "sparse_flash_attention/op_kernel"
     shutil.copytree(

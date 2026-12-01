@@ -4,6 +4,26 @@ namespace FsaV4 {
 inline constexpr uint64_t kContractRevision = 1;
 inline constexpr uint64_t kPlannerRevision = 1;
 inline constexpr uint32_t kInputCount = 58;
+
+inline constexpr int64_t kMaxA3QueryHeads = 128;
+inline constexpr int64_t kMaxA5UnsplitQueryHeads = 64;
+inline constexpr int64_t kA5SplitQueryHeads = 128;
+
+inline constexpr bool UsesSplitG(int64_t heads, bool isA5)
+{
+    return isA5 && heads == kA5SplitQueryHeads;
+}
+
+inline constexpr bool SupportsQueryHeads(int64_t heads, bool isA5)
+{
+    return heads > 0 && (heads <= (isA5 ? kMaxA5UnsplitQueryHeads : kMaxA3QueryHeads) || UsesSplitG(heads, isA5));
+}
+
+inline constexpr const char *QueryHeadRange(bool isA5)
+{
+    return isA5 ? "1-64 or 128" : "1-128";
+}
+
 // Serialized verbatim before the unmodified Attention tiling payload.
 // All fields are uint64 so host/device alignment and offset are explicit.
 struct StageTiling {

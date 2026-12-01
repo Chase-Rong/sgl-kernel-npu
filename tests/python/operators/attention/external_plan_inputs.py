@@ -123,7 +123,6 @@ def v4_inputs(query, host, address, pages, workspace_bytes):
         layer_id=0,
         instance=1,
         scale=SCALE,
-        abi_version=1,
         metadata_sources=[
             selected_tokens(0).to(device),
             pages,

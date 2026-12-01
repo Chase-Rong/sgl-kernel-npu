@@ -1,6 +1,7 @@
 // Included by fused_sparse_attention_overlap.cpp after the common ACL runtime helpers.
 #include "fused_sparse_attention_overlap.h"
-#include "../fsa_attention/abi/fused_sparse_attention_overlap_v4_abi.h"
+#include "../fsa_attention/common/fused_sparse_attention_overlap_v4_contract.h"
+#include "fsa_platform.h"
 #include "planner_prepare.h"
 #include "resident_lifecycle.h"
 #include "shared_execution_adapter.h"
@@ -37,10 +38,12 @@ static at::Tensor FusedSparseAttentionOverlapImpl(
 {
     const auto &fused_opp_api = GetFusedOverlapOppApi();
     auto workspace_bound = SharedWorkspaceBytes();
+    constexpr bool isA5 = FsaPlatform::kTargetArchitecture == FsaPlatform::Architecture::A5;
     TORCH_CHECK(query.device().type() == at::DeviceType::PrivateUse1 && query.is_contiguous() &&
                     (query.scalar_type() == at::kBFloat16 || query.scalar_type() == at::kHalf) && query.dim() == 3 &&
-                    query.size(0) > 0 && query.size(1) > 0 && query.size(2) == 512,
-                "fused_sparse_attention_overlap requires nonempty BF16/FP16 TND query with NoPE512 RoPE0");
+                    query.size(0) > 0 && FsaV4::SupportsQueryHeads(query.size(1), isA5) && query.size(2) == 512,
+                "fused_sparse_attention_overlap requires BF16/FP16 TND NoPE512 RoPE0 query with ",
+                FsaV4::QueryHeadRange(isA5), " heads");
 #if defined(FSA_TARGET_A3)
     TORCH_CHECK(query.scalar_type() == at::kBFloat16, "A3 V4 sparse attention requires BF16");
 #endif
