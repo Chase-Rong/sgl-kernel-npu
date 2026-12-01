@@ -13,6 +13,9 @@ from .hisparse_attention_inputs import (
     torch,
 )
 
+# Register the wheel's V4 vendor before configure_npu initializes CANN.
+pytest.importorskip("sgl_kernel_npu")
+
 
 @pytest.fixture(autouse=True)
 def hisparse_extension():
@@ -81,7 +84,7 @@ def test_fsa_registered_prefix_fill(device, committed):
         ops.shm_allocator_free_by_name(name, device.index)
 
 
-@pytest.mark.parametrize("heads", [16, 32])
+@pytest.mark.parametrize("heads", [1, 3, 4, 8, 16, 17, 32, 64, 128])
 def test_hisparse_v4_attention(device, attention_host, heads):
     from sgl_kernel_npu.hisparse import load_fsa
     from sgl_kernel_npu.operators.attention import hisparse_fused_attention_three_stage

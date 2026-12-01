@@ -42,7 +42,9 @@ bool Geometry(gert::TilingContext *context, FsaV4::StageTiling &p)
     const int64_t blocks = Dim(context, 11, 1), pages = Dim(context, 10, 0);
     const int64_t N = Dim(context, 4, 1), S = Dim(context, 12, 2);
     const int64_t L = Dim(context, 42, 0), P = Dim(context, 1, 0);
-    if (B <= 0 || B > 1024 || T < B || (H != 16 && H != 32) || K <= 0 || K > 2051 || T > INT32_MAX / K || W < K ||
+    // MLA tiling checks the query group size and selects its core geometry.
+    if (B <= 0 || B > 1024 || T < B || H <= 0 || H > UINT32_MAX ||
+        K <= 0 || K > 2051 || T > INT32_MAX / K || W < K ||
         W > 16384 || W % 16 || blocks <= 0 || blocks > 128 || pages <= 0 || pages % blocks || N <= 0 ||
         N > UINT32_MAX || S <= K || S > UINT32_MAX || L <= 0 || L > UINT32_MAX || *layer < 0 || *layer >= L || P <= 0 ||
         P > INT64_MAX / (128 * 512 * 2))

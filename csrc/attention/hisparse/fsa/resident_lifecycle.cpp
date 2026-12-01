@@ -319,9 +319,9 @@ void CompleteCommon(at::TensorList inputs, int64_t capacity, int64_t layer_index
         const auto &output = finish[0];
         TORCH_CHECK(output.device() == keys.device() && output.is_contiguous() && output.dim() == 3 &&
                         output.size(0) > 0 && output.size(0) <= 6144 &&
-                        (output.size(1) == 16 || output.size(1) == 32) && output.size(2) == 512 &&
+                        output.size(1) > 0 && output.size(1) <= UINT32_MAX / 512 && output.size(2) == 512 &&
                         (output.scalar_type() == at::kHalf || output.scalar_type() == at::kBFloat16),
-                    "private finish requires contiguous H16 or H32 NoPE512 output");
+                    "private finish requires contiguous NoPE512 output and a uint32 row width");
         Check(finish[1], keys, at::kInt, {output.size(0)}, "private finish row mapping");
         Check(finish[2], keys, at::kLong, {geometry.rows}, "private finish native owners");
         for (const auto &tensor : inputs)

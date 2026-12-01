@@ -20,7 +20,7 @@ Import the package before NPU initialization to register the bundled V4 vendor. 
 
 ## External planner and V4 attention
 
-`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` runs a metadata planner and the V4 attention consumer on the current stream. Query and result are contiguous TND tensors shaped `[rows, heads, 512]` with 16 or 32 local heads and zero RoPE width. KV uses 128-token pages. TopK is at most 2051, with up to six query routes per request. Both the resident capacity and the union width must cover `routes * TopK`.
+`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` runs a metadata planner and the V4 attention consumer on the current stream. Query and result are contiguous TND tensors shaped `[rows, heads, 512]` with zero RoPE width. Each rank uses one KV head. The MLA tiler sizes the work from the query tensor's local head count and accepts 1 through 64 or 128 local heads. KV uses 128-token pages. TopK is at most 2051, with up to six query routes per request. Both the resident capacity and the union width must cover `routes * TopK`.
 
 The caller supplies planner inputs and outputs, request and layer state, lease and adapter buffers, the host tensor and its registered device address, the NPU resident tensor, the block table and a contiguous 64-byte-aligned NPU byte workspace. The call returns the attention tensor and updates the buffers declared mutable in the Torch schema. The runtime checks each tensor's shape, dtype and aliasing before enqueue. Keep payloads, buffers and registrations live until stream work and graph replays finish. With an asynchronous current-token writeback, pass its readiness event as the last argument. The default event value of zero uses stream ordering.
 
@@ -38,7 +38,7 @@ The metadata helpers in `sgl_kernel_npu.hisparse` expose the graph-buffer operat
 
 ## Validation on the target NPU
 
-The graph tests cover 16 and 32 local heads. Each replay includes metadata planning and V4 attention. They compare cold decode, all-hit replay and a replay with 512 new misses against FP32 attention over the registered host KV. They also check the resident locations and payloads. The fixture passes the same device ID to ACL and the driver.
+The graph tests cover 1, 3, 4, 8, 16, 17, 32, 64, and 128 local query heads. Each replay includes metadata planning and V4 attention. They compare cold decode, all-hit replay and a replay with 512 new misses against FP32 attention over the registered host KV. They also check the resident locations and payloads. The fixture passes the same device ID to ACL and the driver.
 
 ```bash
 python -m pytest -q tests/python/operators/attention/test_hisparse_{host,external_plan}.py --npu-device 0

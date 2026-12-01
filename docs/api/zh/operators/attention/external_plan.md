@@ -20,7 +20,7 @@ python -m pip install --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
 
 ## external planner 与 V4 注意力
 
-`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` 在当前流上执行元数据规划及 V4 注意力。输入 Query 和返回的注意力结果均为连续的 TND 张量，形状为 `[rows, heads, 512]`，本地头数为 16 或 32，RoPE 维度为 0。一个 KV 页包含 128 个 token。TopK 最大为 2051，每个请求最多支持六条查询路由。常驻容量和请求并集的宽度均须覆盖 `routes * TopK`。
+`sgl_kernel_npu.operators.attention.hisparse_fused_attention_three_stage` 在当前流上执行元数据规划及 V4 注意力。输入 Query 和返回的注意力结果均为连续的 TND 张量，形状为 `[rows, heads, 512]`，RoPE 维度为 0。每个 rank 使用一个 KV 头。MLA tiling 按输入张量的本地 Query 头数分块，接受 1 至 64 或 128 个本地头。一个 KV 页包含 128 个 token。TopK 最大为 2051，每个请求最多支持六条查询路由。常驻容量和请求并集的宽度均须覆盖 `routes * TopK`。
 
 调用方提供规划输入和输出、请求及层状态、租约和适配缓冲区、主机张量和已注册的设备地址、NPU 常驻张量、页表，以及起始地址按 64 字节对齐的连续 NPU 字节工作区。算子返回注意力结果，同时更新 Torch schema 标注为可变的缓冲区。提交前会检查形状、数据类型及内存重叠。主机注册和所有相关缓冲区须保留到流及图回放完成。当前 token 异步回写时，可通过最后一个参数传入就绪事件。默认值 0 使用流上的先后顺序。
 
@@ -38,7 +38,7 @@ print(fsa.hisparse_fused_attention_three_stage.default._schema)
 
 ## 目标 NPU 验证
 
-图用例覆盖 16 和 32 个本地头，回放包含规划与 V4 注意力。用例将冷加载、全命中回放以及增加 512 个未命中 token 后的回放与 CPU FP32 注意力对照，并检查常驻位置与 KV 内容。注册夹具向 ACL 和驱动传入同一设备编号。
+图用例覆盖 1、3、4、8、16、17、32、64 和 128 个本地 Query 头，回放包含规划与 V4 注意力。用例将冷加载、全命中回放以及增加 512 个未命中 token 后的回放与 CPU FP32 注意力对照，并检查常驻位置与 KV 内容。注册夹具向 ACL 和驱动传入同一设备编号。
 
 ```bash
 python -m pytest -q tests/python/operators/attention/test_hisparse_{host,external_plan}.py --npu-device 0
