@@ -10,7 +10,7 @@ using namespace AscendC;
 
 constexpr uint32_t kColumns = 2080;
 constexpr uint32_t kDirectoryTile = 512;
-constexpr uint32_t kQueryTile = 256;
+constexpr uint32_t kQueryTile = FsaA3AdaptiveProbe::kWideQueries;
 
 __aicore__ inline uint32_t Align32(uint32_t bytes) {
     return (bytes + 31) / 32 * 32;
@@ -19,10 +19,13 @@ __aicore__ inline uint32_t Align32(uint32_t bytes) {
 __aicore__ inline uint32_t LookupScratchWords(uint32_t width, uint32_t capacity,
     uint32_t directoryWidth) {
     const uint32_t base = 2 * width > directoryWidth ? 2 * width : directoryWidth;
-    const uint32_t offsetsEnd = Align32(capacity * 9) + kColumns * sizeof(int32_t) +
-        Align32((kColumns + 31) / 32 * sizeof(uint32_t)) + kQueryTile * sizeof(int64_t);
-    const uint32_t required = (offsetsEnd + FsaA3AdaptiveProbe::kStorageBytes) / sizeof(uint32_t);
+    const uint32_t probeOffset = Align32(capacity * 9) + kColumns * sizeof(int32_t) +
+        Align32((kColumns + 31) / 32 * sizeof(uint32_t)) + kQueryTile * (sizeof(int64_t) + sizeof(uint32_t));
     constexpr uint32_t limit = (192 - 64) * 1024 / sizeof(uint32_t);
+    const uint32_t wide = (probeOffset + FsaA3AdaptiveProbe::kStorageBytes<kQueryTile>) / sizeof(uint32_t);
+    const uint32_t narrow = (probeOffset +
+        FsaA3AdaptiveProbe::kStorageBytes<FsaA3AdaptiveProbe::kNarrowQueries>) / sizeof(uint32_t);
+    const uint32_t required = wide <= limit ? wide : narrow;
     return required > base && required <= limit ? required : base;
 }
 
@@ -127,7 +130,11 @@ __aicore__ inline int32_t Lookup(const Inputs &input, const Geometry &geometry,
     const auto cacheable = reinterpret_cast<__ubuf__ const uint32_t *>(cached.GetPhyAddr());
     const auto output = reinterpret_cast<__ubuf__ int32_t *>(slots.GetPhyAddr());
     const uint32_t limit = geometry.directoryWidth < 128 ? geometry.directoryWidth : 128;
-    const bool vectorProbe = uint64_t(sourceOffset) + FsaA3AdaptiveProbe::kStorageBytes <= uint64_t(hashWords) * 4;
+    const uint32_t probeOffset = sourceOffset + kQueryTile * sizeof(uint32_t);
+    const auto probeWorkspace = storage[probeOffset];
+    const bool wideProbe = uint64_t(probeOffset) + FsaA3AdaptiveProbe::kStorageBytes<kQueryTile> <= uint64_t(hashWords) * 4;
+    constexpr uint32_t narrowQueries = FsaA3AdaptiveProbe::kNarrowQueries;
+    const bool narrowProbe = uint64_t(probeOffset) + FsaA3AdaptiveProbe::kStorageBytes<narrowQueries> <= uint64_t(hashWords) * 4;
     for (uint32_t offset = 0; valid && offset < count; offset += kQueryTile) {
         const uint32_t size = count - offset < kQueryTile ? count - offset : kQueryTile;
         FsaA3Dma::Load(queries, keySource + offset, size);
@@ -135,13 +142,19 @@ __aicore__ inline int32_t Lookup(const Inputs &input, const Geometry &geometry,
             source[kQueryTile].template ReinterpretCast<uint32_t>(),
             values.template ReinterpretCast<uint32_t>(),
             values[kQueryTile].template ReinterpretCast<uint16_t>(), size, geometry.hostTokens);
-        if (vectorProbe) {
-            for (uint32_t begin = 0; valid && begin < size; begin += FsaA3AdaptiveProbe::kQueries) {
-                const uint32_t active = size - begin < FsaA3AdaptiveProbe::kQueries ?
-                    size - begin : FsaA3AdaptiveProbe::kQueries;
-                valid = FsaA3AdaptiveProbe::Run(directory, identities, eligible, queries[begin],
+        if (wideProbe && size > narrowQueries) {
+            valid = FsaA3AdaptiveProbe::Run<kQueryTile>(directory, identities, eligible, queries,
+                source.template ReinterpretCast<uint32_t>(), slots[offset],
+                probeWorkspace, cacheable, offset, size,
+                geometry.capacity, geometry.directoryWidth, geometry.hostTokens, unionKeysValidated);
+            continue;
+        }
+        if (narrowProbe) {
+            for (uint32_t begin = 0; valid && begin < size; begin += narrowQueries) {
+                const uint32_t active = size - begin < narrowQueries ? size - begin : narrowQueries;
+                valid = FsaA3AdaptiveProbe::Run<narrowQueries>(directory, identities, eligible, queries[begin],
                     source[begin].template ReinterpretCast<uint32_t>(), slots[offset + begin],
-                    storage[sourceOffset], cacheable, offset + begin, active,
+                    probeWorkspace, cacheable, offset + begin, active,
                     geometry.capacity, geometry.directoryWidth, geometry.hostTokens, unionKeysValidated);
             }
             continue;

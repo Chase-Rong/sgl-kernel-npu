@@ -6,14 +6,18 @@
 namespace FsaA3AdaptiveProbe {
 using namespace AscendC;
 
-constexpr uint32_t kQueries = 128;
-constexpr uint32_t kStorageBytes = 8192;
+constexpr uint32_t kNarrowQueries = 128;
+constexpr uint32_t kWideQueries = 256;
+constexpr uint32_t kPredicateBytes = 32;
+template <uint32_t Queries>
+inline constexpr uint32_t kStorageBytes = 13 * Queries * sizeof(uint32_t) + 10 * kPredicateBytes;
 
 template<class Value>
 __aicore__ inline __ubuf__ Value *Pointer(LocalTensor<Value> tensor) {
     return reinterpret_cast<__ubuf__ Value *>(tensor.GetPhyAddr());
 }
 
+template <uint32_t kQueries>
 __aicore__ inline bool Run(LocalTensor<int16_t> directory, LocalTensor<int64_t> identities,
     LocalTensor<uint8_t> eligibility, LocalTensor<int64_t> keys,
     LocalTensor<uint32_t> hashes, LocalTensor<int32_t> output, LocalTensor<uint8_t> workspace,
@@ -31,21 +35,24 @@ __aicore__ inline bool Run(LocalTensor<int16_t> directory, LocalTensor<int64_t> 
         if ((cacheable[column / 32] & (1U << (column % 32))) &&
             (keyValues[index] < 0 || keyValues[index] >= hostTokens)) return false;
     }
-    auto offsets = workspace[1024].ReinterpretCast<uint32_t>();
-    auto keyLow = workspace[1536].ReinterpretCast<uint32_t>();
-    auto keyHigh = workspace[2048].ReinterpretCast<uint32_t>();
-    auto slotValues = workspace[2560].ReinterpretCast<float>();
-    auto identityLow = workspace[3072].ReinterpretCast<uint32_t>();
-    auto identityHigh = workspace[3584].ReinterpretCast<uint32_t>();
-    auto indices = workspace[4096].ReinterpretCast<uint32_t>();
-    auto selectedValues = workspace[4608].ReinterpretCast<float>();
-    auto temporary = workspace[5120].ReinterpretCast<float>();
-    auto constants = workspace[5632].ReinterpretCast<uint32_t>();
-    auto flagValues = workspace[6144].ReinterpretCast<int16_t>();
-    auto converted = workspace[6656].ReinterpretCast<float>();
-    auto gatheredSlots = workspace[7168].ReinterpretCast<int16_t>();
-    auto gatheredFlags = workspace[7424].ReinterpretCast<uint16_t>();
-    auto predicates = workspace[7680];
+    constexpr uint32_t vectorBytes = kQueries * sizeof(uint32_t);
+    constexpr uint32_t maskHalfWords = kQueries / 16;
+    constexpr uint32_t maskWords = kQueries / 32;
+    auto offsets = workspace.ReinterpretCast<uint32_t>();
+    auto keyLow = workspace[vectorBytes].ReinterpretCast<uint32_t>();
+    auto keyHigh = workspace[2 * vectorBytes].ReinterpretCast<uint32_t>();
+    auto slotValues = workspace[3 * vectorBytes].ReinterpretCast<float>();
+    auto identityLow = workspace[4 * vectorBytes].ReinterpretCast<uint32_t>();
+    auto identityHigh = workspace[5 * vectorBytes].ReinterpretCast<uint32_t>();
+    auto indices = workspace[6 * vectorBytes].ReinterpretCast<uint32_t>();
+    auto selectedValues = workspace[7 * vectorBytes].ReinterpretCast<float>();
+    auto temporary = workspace[8 * vectorBytes].ReinterpretCast<float>();
+    auto constants = workspace[9 * vectorBytes].ReinterpretCast<uint32_t>();
+    auto flagValues = workspace[10 * vectorBytes].ReinterpretCast<int16_t>();
+    auto converted = workspace[11 * vectorBytes].ReinterpretCast<float>();
+    auto gatheredSlots = workspace[12 * vectorBytes].ReinterpretCast<int16_t>();
+    auto gatheredFlags = workspace[12 * vectorBytes + vectorBytes / 2].ReinterpretCast<uint16_t>();
+    auto predicates = workspace[13 * vectorBytes];
     auto active = predicates;
     auto matchLow = predicates[32];
     auto matchHigh = predicates[64];
@@ -57,7 +64,7 @@ __aicore__ inline bool Run(LocalTensor<int16_t> directory, LocalTensor<int64_t> 
     auto badAny = predicates[256];
     auto predicateTemporary = predicates[288];
     auto activeWords = Pointer(active.ReinterpretCast<uint32_t>());
-    for (uint32_t index = 0; index < 8; ++index) activeWords[index] = 0;
+    for (uint32_t index = 0; index < kPredicateBytes / sizeof(uint32_t); ++index) activeWords[index] = 0;
     for (uint32_t begin = 0; begin < count; begin += 32) {
         const uint32_t column = columnOffset + begin;
         const uint32_t shift = column % 32;
@@ -77,7 +84,7 @@ __aicore__ inline bool Run(LocalTensor<int16_t> directory, LocalTensor<int64_t> 
     Duplicate(selectedValues, float(int32_t(capacity)), kQueries);
     Duplicate(constants.ReinterpretCast<int32_t>(), int32_t{0x00010001}, kQueries / 2);
     Duplicate(constants[kQueries / 2].ReinterpretCast<int32_t>(), int32_t{0x00ff00ff}, kQueries / 2);
-    Duplicate(badAny.ReinterpretCast<int16_t>(), int16_t{0}, 8);
+    Duplicate(badAny.ReinterpretCast<int16_t>(), int16_t{0}, maskHalfWords);
     PipeBarrier<PIPE_V>();
     ShiftLeft(offsets, hashes, uint32_t{1}, count);
     uint64_t gathered = 0;
@@ -129,27 +136,31 @@ __aicore__ inline bool Run(LocalTensor<int16_t> directory, LocalTensor<int64_t> 
         ShiftRight(flagValues[kQueries].ReinterpretCast<uint16_t>(), gatheredFlags, uint16_t{8}, kQueries);
         And(gatheredFlags, gatheredFlags, constants[kQueries / 2].ReinterpretCast<uint16_t>(), kQueries);
         And(match.ReinterpretCast<uint16_t>(), matchLow.ReinterpretCast<uint16_t>(),
-            matchHigh.ReinterpretCast<uint16_t>(), 8);
+            matchHigh.ReinterpretCast<uint16_t>(), maskHalfWords);
         PipeBarrier<PIPE_V>();
         Sub(flagValues[kQueries], flagValues[kQueries], gatheredFlags.ReinterpretCast<int16_t>(), kQueries);
         And(bad.ReinterpretCast<uint16_t>(), bad.ReinterpretCast<uint16_t>(),
-            nonnegative.ReinterpretCast<uint16_t>(), 8);
+            nonnegative.ReinterpretCast<uint16_t>(), maskHalfWords);
         And(match.ReinterpretCast<uint16_t>(), match.ReinterpretCast<uint16_t>(),
-            nonnegative.ReinterpretCast<uint16_t>(), 8);
+            nonnegative.ReinterpretCast<uint16_t>(), maskHalfWords);
         PipeBarrier<PIPE_V>();
         Mul(flagValues, flagValues, flagValues[kQueries], kQueries);
-        And(bad.ReinterpretCast<uint16_t>(), bad.ReinterpretCast<uint16_t>(), active.ReinterpretCast<uint16_t>(), 8);
-        And(match.ReinterpretCast<uint16_t>(), match.ReinterpretCast<uint16_t>(), active.ReinterpretCast<uint16_t>(), 8);
+        And(bad.ReinterpretCast<uint16_t>(), bad.ReinterpretCast<uint16_t>(),
+            active.ReinterpretCast<uint16_t>(), maskHalfWords);
+        And(match.ReinterpretCast<uint16_t>(), match.ReinterpretCast<uint16_t>(),
+            active.ReinterpretCast<uint16_t>(), maskHalfWords);
         PipeBarrier<PIPE_V>();
         Add(flagValues, flagValues, gatheredFlags.ReinterpretCast<int16_t>(), kQueries);
-        Or(badAny.ReinterpretCast<uint16_t>(), badAny.ReinterpretCast<uint16_t>(), bad.ReinterpretCast<uint16_t>(), 8);
+        Or(badAny.ReinterpretCast<uint16_t>(), badAny.ReinterpretCast<uint16_t>(),
+            bad.ReinterpretCast<uint16_t>(), maskHalfWords);
         PipeBarrier<PIPE_V>();
         Cast(temporary, flagValues, RoundMode::CAST_NONE, kQueries);
         PipeBarrier<PIPE_V>();
         CompareScalar(eligible, temporary, 0.0f, CMPMODE::NE, kQueries);
         PipeBarrier<PIPE_V>();
-        And(match.ReinterpretCast<uint16_t>(), match.ReinterpretCast<uint16_t>(), eligible.ReinterpretCast<uint16_t>(), 8);
-        Duplicate(predicateTemporary.ReinterpretCast<int16_t>(), int16_t{-1}, 8);
+        And(match.ReinterpretCast<uint16_t>(), match.ReinterpretCast<uint16_t>(),
+            eligible.ReinterpretCast<uint16_t>(), maskHalfWords);
+        Duplicate(predicateTemporary.ReinterpretCast<int16_t>(), int16_t{-1}, maskHalfWords);
         PipeBarrier<PIPE_V>();
         Duplicate(converted, float(int32_t(capacity)), 8);
         PipeBarrier<PIPE_V>();
@@ -162,11 +173,11 @@ __aicore__ inline bool Run(LocalTensor<int16_t> directory, LocalTensor<int64_t> 
         ResetMask();
         SetMaskNorm();
         Sub(predicateTemporary.ReinterpretCast<int16_t>(), predicateTemporary.ReinterpretCast<int16_t>(),
-            empty.ReinterpretCast<int16_t>(), 8);
+            empty.ReinterpretCast<int16_t>(), maskHalfWords);
         PipeBarrier<PIPE_V>();
         Min(selectedValues, selectedValues, temporary, kQueries);
         And(active.ReinterpretCast<uint16_t>(), active.ReinterpretCast<uint16_t>(),
-            predicateTemporary.ReinterpretCast<uint16_t>(), 8);
+            predicateTemporary.ReinterpretCast<uint16_t>(), maskHalfWords);
         Adds(offsets.ReinterpretCast<int32_t>(), offsets.ReinterpretCast<int32_t>(), int32_t{2}, kQueries);
         PipeBarrier<PIPE_V>();
         ++rounds;
@@ -174,18 +185,18 @@ __aicore__ inline bool Run(LocalTensor<int16_t> directory, LocalTensor<int64_t> 
             SetFlag<HardEvent::V_S>(5);
             WaitFlag<HardEvent::V_S>(5);
             uint32_t remaining = 0;
-            for (uint32_t word = 0; word < 4; ++word) remaining |= activeWords[word];
+            for (uint32_t word = 0; word < maskWords; ++word) remaining |= activeWords[word];
             if (remaining == 0) break;
             if (count == kQueries && rounds == 4 && limit > 4) {
                 uint32_t survivors = 0;
-                for (uint32_t word = 0; word < 4; ++word) {
+                for (uint32_t word = 0; word < maskWords; ++word) {
                     uint32_t bits = activeWords[word];
                     bits -= (bits >> 1) & 0x55555555U;
                     bits = (bits & 0x33333333U) + ((bits >> 2) & 0x33333333U);
                     bits = (bits + (bits >> 4)) & 0x0f0f0f0fU;
                     survivors += (bits * 0x01010101U) >> 24;
                 }
-                if (survivors >= 32) vectorLimit = limit < 8 ? limit : 8;
+                if (survivors >= kQueries / 4) vectorLimit = limit < 8 ? limit : 8;
             }
             SetFlag<HardEvent::S_V>(5);
             WaitFlag<HardEvent::S_V>(5);
@@ -196,7 +207,7 @@ __aicore__ inline bool Run(LocalTensor<int16_t> directory, LocalTensor<int64_t> 
     WaitFlag<HardEvent::V_S>(5);
     const auto errorWords = Pointer(badAny.ReinterpretCast<uint32_t>());
     uint32_t remaining = 0, error = 0;
-    for (uint32_t index = 0; index < 4; ++index) {
+    for (uint32_t index = 0; index < maskWords; ++index) {
         remaining |= activeWords[index];
         error |= errorWords[index];
     }

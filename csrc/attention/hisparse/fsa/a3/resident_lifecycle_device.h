@@ -601,6 +601,17 @@ __aicore__ inline void PublishUnique(
             {changedCount, failures, removed, inserted, reused});
 }
 
+__aicore__ inline int32_t ReleaseReference(
+    __gm__ bool *terminal, __gm__ int32_t *layerInflight,
+    __gm__ int32_t *aggregateInflight, uint32_t request, bool active, bool executing) {
+    terminal[request] = terminal[request] || active;
+    if (executing) {
+        --layerInflight[request];
+        FsaA3Control::ExclusiveAdd(aggregateInflight + request, int32_t{-1});
+    }
+    return aggregateInflight[request];
+}
+
 __aicore__ inline void Complete(
     __gm__ const bool *lease_active, __gm__ const int64_t *lease_generation,
     __gm__ const int64_t *lease_epoch, __gm__ const int64_t *lease_version,
@@ -621,8 +632,17 @@ __aicore__ inline void Complete(
     __gm__ int32_t *directory_entries = nullptr, __gm__ int64_t *directory_control = nullptr,
     uint32_t directory_width = 0, PublicationTile *publication = nullptr,
     bool alreadyPublished = false) {
-    FsaA3StageCache::Begin(lifecycle_error);
     const uint32_t lane = 0U;
+    // The parallel stage has already checked the counts and published this bank.
+    // Only the single completion executor writes the lease and reference arrays.
+    if (alreadyPublished && release[request] != kPending) {
+        const bool active = lease_active[request];
+        const bool executing = Executing(active, terminal[request], lease_serial[request],
+            layer_serial[request], layer_inflight[request]);
+        ReleaseReference(terminal, layer_inflight, aggregate_inflight, request, active, executing);
+        return;
+    }
+    FsaA3StageCache::Begin(lifecycle_error);
     const bool active = lease_active[request];
     const bool executing = Executing(active, terminal[request], lease_serial[request],
                                       layer_serial[request], layer_inflight[request]);
@@ -768,11 +788,8 @@ __aicore__ inline void Complete(
     }
     FsaA3Control::Fence(); FsaA3Control::Fence();
     if (lane == 0) {
-        terminal[request] = terminal[request] || active;
-        if (executing) layer_inflight[request] -= 1;
-        const int32_t previous = FsaA3Control::ExclusiveAdd(aggregate_inflight + request,
-                                                executing ? int32_t{-1} : int32_t{0});
-        const int32_t remaining = previous - static_cast<int32_t>(executing);
+        const int32_t remaining = ReleaseReference(terminal, layer_inflight, aggregate_inflight,
+            request, active, executing);
         unstable[0] = remaining == 0 && release[request] == kPending ? 1U : 0U;
     }
     FsaA3Control::Fence();

@@ -36,7 +36,45 @@ __aicore__ inline uint64_t PublicationUbBytes(uint32_t selected, uint32_t capaci
 }
 
 __aicore__ inline __gm__ uint32_t *PublicationReport(GM_ADDR membership, uint32_t batch) {
-    return reinterpret_cast<__gm__ uint32_t *>(membership + int64_t(batch) * 16400 * 2 + kParallelReportOffset);
+    return reinterpret_cast<__gm__ uint32_t *>(membership +
+        int64_t(batch) * FsaPreparedPlan::kMembershipInt16Stride * sizeof(int16_t) + kParallelReportOffset);
+}
+
+__aicore__ inline void CollectPublishedOwners(GM_ADDR membership, GM_ADDR owners,
+    uint32_t batches, uint32_t requests, LocalTensor<uint32_t> reports,
+    LocalTensor<uint32_t> published) {
+    constexpr uint32_t reportBytes = kParallelReportWords * sizeof(uint32_t);
+    constexpr uint32_t maxBatches = kParallelReportOffset / (3 * sizeof(int32_t));
+    static_assert(maxBatches * reportBytes <= kPublicationTile);
+    FsaA3Dma::Fill32(published, (requests + 31) / 32, 0);
+    auto values = reinterpret_cast<__ubuf__ uint32_t *>(reports.GetPhyAddr());
+#ifdef FSA_A3_CONTROL_CPU_TEST
+    for (uint32_t batch = 0; batch < batches; ++batch) {
+        const auto source = PublicationReport(membership, batch);
+        for (uint32_t field = 0; field < kParallelReportWords; ++field)
+            values[batch * kParallelReportWords + field] = source[field];
+    }
+#else
+    constexpr uint32_t rowBytes = FsaPreparedPlan::kMembershipInt16Stride * sizeof(int16_t);
+    GlobalTensor<uint32_t> source;
+    source.SetGlobalBuffer(PublicationReport(membership, 0));
+    SetFlag<HardEvent::S_MTE2>(EVENT_ID6);
+    WaitFlag<HardEvent::S_MTE2>(EVENT_ID6);
+    DataCopyPad(reports, source,
+        DataCopyExtParams{static_cast<uint16_t>(batches), reportBytes, rowBytes - reportBytes, 0, 0},
+        DataCopyPadExtParams<uint32_t>{false, 0, 0, 0});
+    SetFlag<HardEvent::MTE2_S>(EVENT_ID6);
+    WaitFlag<HardEvent::MTE2_S>(EVENT_ID6);
+#endif
+    const auto ownerList = reinterpret_cast<__gm__ const int64_t *>(owners);
+    const auto publishedBits = reinterpret_cast<__ubuf__ uint32_t *>(published.GetPhyAddr());
+    for (uint32_t batch = 0; batch < batches; ++batch) {
+        const auto report = values + batch * kParallelReportWords;
+        const uint32_t owner = report[1];
+        if (report[0] == kParallelReportMagic && report[2] == 1 &&
+            owner > 0 && owner < requests && ownerList[batch] == owner)
+            publishedBits[owner / 32] |= 1U << (owner % 32);
+    }
 }
 
 struct PublicationScratch {
@@ -318,7 +356,7 @@ __aicore__ inline void CompleteAndPublish(TPipe &pipe,
             FsaFinish::FillSelected(tail->output, tail->requests, tail->attentionRows,
                 status, rows, tail->queryRows, tail->heads);
 #endif
-        TBuf<TPosition::VECCALC> scratchBuffer, publicationBuffer;
+        TBuf<TPosition::VECCALC> scratchBuffer, publicationBuffer, publishedBuffer;
         pipe.InitBuffer(scratchBuffer, (capacity < 128 ? 256 : 2 * capacity) * sizeof(uint32_t));
         auto scratch = scratchBuffer.Get<uint32_t>();
         const uint64_t bankOffset = static_cast<uint64_t>(layer) *
@@ -326,6 +364,14 @@ __aicore__ inline void CompleteAndPublish(TPipe &pipe,
         constexpr uint32_t readyBytes = SharedExecutionAdapter::kReadyTileBytes;
         pipe.InitBuffer(publicationBuffer, readyBytes > ResidentLifecycle::kPublicationTileBytes ?
             readyBytes : ResidentLifecycle::kPublicationTileBytes);
+        const __ubuf__ uint32_t *publishedOwners = nullptr;
+        if (parallel) {
+            pipe.InitBuffer(publishedBuffer, PublicationAlign32(((requests + 31) / 32) * sizeof(uint32_t)));
+            auto published = publishedBuffer.Get<uint32_t>();
+            CollectPublishedOwners(reportMembership, owners, rows, requests,
+                publicationBuffer.Get<uint32_t>(), published);
+            publishedOwners = reinterpret_cast<__ubuf__ const uint32_t *>(published.GetPhyAddr());
+        }
         ResidentLifecycle::PublicationTile publication(publicationBuffer.Get<uint8_t>());
         SharedExecutionAdapter::ReadyTile readyTile(publicationBuffer.Get<int32_t>());
         FsaA3Control::Fence();
@@ -335,21 +381,12 @@ __aicore__ inline void CompleteAndPublish(TPipe &pipe,
                 ((__gm__ bool *)success)[request] = false;
                 continue;
             }
-            FsaA3Control::Fence();
-            bool published = false;
-            if (parallel) {
-                auto report = publicationBuffer.Get<uint32_t>();
-                for (uint32_t batch = 0; batch < rows; ++batch) {
-                    if (((__gm__ const int64_t *)owners)[batch] != request) continue;
-                    FsaA3Dma::Load(report, PublicationReport(reportMembership, batch), kParallelReportWords);
-                    if (report.GetValue(0) == kParallelReportMagic && report.GetValue(1) == request &&
-                        report.GetValue(2) == 1) {
-                        published = true;
-                        ((__gm__ bool *)success)[request] = true;
-                    }
-                }
-            }
-            if (!published) {
+            const bool published = publishedOwners != nullptr &&
+                (publishedOwners[request / 32] & (1U << (request % 32))) != 0;
+            if (published) {
+                ((__gm__ bool *)success)[request] = true;
+            } else {
+                FsaA3Control::Fence();
                 SharedExecutionAdapter::Complete(
                     (__gm__ const int64_t *)adapterOwners, (__gm__ const int64_t *)expected,
                     (__gm__ const int64_t *)completion, (__gm__ const int32_t *)status,
@@ -360,8 +397,8 @@ __aicore__ inline void CompleteAndPublish(TPipe &pipe,
                     (__gm__ bool *)reusable + bankOffset, (__gm__ int32_t *)error,
                     (__gm__ bool *)success, (__ubuf__ uint32_t *)scratch.GetPhyAddr(),
                     request, rows, requests, topk, capacity, &readyTile);
+                FsaA3Control::Fence();
             }
-            FsaA3Control::Fence();
             ResidentLifecycle::Complete(
                 (__gm__ const bool *)active, (__gm__ const int64_t *)generation,
                 (__gm__ const int64_t *)epoch, (__gm__ const int64_t *)version,
@@ -379,8 +416,8 @@ __aicore__ inline void CompleteAndPublish(TPipe &pipe,
                 request, rows, topk, requests, capacity, layers, layer, checkEpoch,
                 (__gm__ const int32_t *)counts, true, (__gm__ int32_t *)directoryEntries,
                 (__gm__ int64_t *)directoryControl, directoryWidth, &publication, published);
-            FsaA3Control::Fence();
         }
+        FsaA3Control::Fence();
     }
 #endif
 }
