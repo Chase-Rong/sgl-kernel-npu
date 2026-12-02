@@ -423,38 +423,47 @@ __aicore__ inline void GeneratePooledBodyMetadata(Scratch scratch, int32_t rowOf
 #endif
 }
 
+__aicore__ inline uint32_t FindPooledQuad(const __ubuf__ int64_t *keys,
+    const __ubuf__ uint32_t *quads, uint32_t buckets, int64_t key) {
+    const uint32_t mask = buckets - 1;
+    uint32_t bucket = PooledHash(key, 4) & mask;
+    while (quads[bucket] != UINT32_MAX && keys[quads[bucket]] != key)
+        bucket = (bucket + 1) & mask;
+    return bucket;
+}
+
 __aicore__ inline bool TryUniquePooledRow(const Inputs &input, const Outputs &output,
     const Geometry &geometry, uint32_t batch, uint32_t row, Scratch scratch,
     uint32_t &unique) {
-    constexpr uint32_t bitmapWords = 2048;
-    constexpr uint32_t bitmapMask = bitmapWords * 32 - 1;
+    // At most 512 body quads occupy this table. Keep a column index so probes
+    // compare the full physical key across disjoint host pages.
+    constexpr uint32_t quadBuckets = 2048;
     if (geometry.width < 2051 || geometry.capacity < kPooledBodyColumns) return false;
     const uint64_t rowOffset = uint64_t(row) * geometry.topk;
     FsaA3Dma::Load(scratch.Keys(), input.physical + rowOffset, geometry.topk);
     FsaA3Dma::Load(scratch.Stability(),
         reinterpret_cast<__gm__ const uint8_t *>(input.stable) + rowOffset, geometry.topk);
-    FsaA3Dma::Fill32(scratch.hash, bitmapWords, 0);
+    FsaA3Dma::Fill32(scratch.hash, quadBuckets, UINT32_MAX);
     const auto keys = Pointer(scratch.Keys());
     const auto stable = Pointer(scratch.Stability());
-    auto presence = Pointer(scratch.hash);
+    auto quads = Pointer(scratch.hash);
     for (uint32_t column = 0; column < kPooledBodyColumns; column += 4) {
         const int64_t key = keys[column];
         if (key < 0 || (key & 3) != 0 || key > geometry.hostTokens - 4) return false;
         for (uint32_t offset = 1; offset < 4; ++offset)
             if (keys[column + offset] != key + offset ||
                 stable[column + offset] != stable[column]) return false;
-        const uint32_t quad = uint32_t(uint64_t(key) >> 2) & bitmapMask;
-        const uint32_t bit = 1U << (quad % 32);
-        if (presence[quad / 32] & bit) return false;
-        presence[quad / 32] |= bit;
+        const uint32_t bucket = FindPooledQuad(keys, quads, quadBuckets, key);
+        if (quads[bucket] != UINT32_MAX) return false;
+        quads[bucket] = column;
     }
     uint32_t selected = kPooledBodyColumns;
     for (uint32_t column = kPooledBodyColumns; column < geometry.topk; ++column) {
         const int64_t key = keys[column];
         if (key < -1 || key >= geometry.hostTokens) return false;
         if (key < 0) continue;
-        const uint32_t quad = uint32_t(uint64_t(key) >> 2) & bitmapMask;
-        if (presence[quad / 32] & (1U << (quad % 32))) return false;
+        const int64_t quad = key - (key & 3);
+        if (quads[FindPooledQuad(keys, quads, quadBuckets, quad)] != UINT32_MAX) return false;
         for (uint32_t previous = kPooledBodyColumns; previous < column; ++previous)
             if (keys[previous] == key) return false;
         ++selected;
@@ -487,13 +496,6 @@ __aicore__ inline bool TryUniquePooledRow(const Inputs &input, const Outputs &ou
 __aicore__ inline bool TryPooledUnion(const Inputs &input, const Outputs &output,
     const Geometry &geometry, uint32_t batch, uint32_t begin, uint32_t end,
     Scratch scratch, uint32_t &unique, bool &sharedColumns, bool &contiguousFirstBody) {
-    if (geometry.topk != 2051 || end <= begin || end - begin > 6 || geometry.hostTokens < 4)
-        return false;
-    if (end - begin == 1 && TryUniquePooledRow(input, output, geometry, batch, begin, scratch, unique)) {
-        sharedColumns = true;
-        contiguousFirstBody = true;
-        return true;
-    }
     constexpr uint32_t unitsPerRow = 515;
     constexpr uint32_t mapStride = 520;
     constexpr uint32_t representative = 1U << 31;
@@ -668,13 +670,18 @@ __aicore__ inline bool TryPrepare(const Inputs &input, const Outputs &output,
     uint32_t unique = 0, missing = 0;
     bool sparsePack = false;
     bool sharedColumns = true;
-    bool contiguousFirstBody = false;
-    const bool direct = generatedMetadata && TryDirectColumns(input, output, g, batch, begin, end, owner, scratch, missing);
+    const bool pooled = generatedMetadata && pooledFour && g.topk == 2051 &&
+        end - begin <= 6 && g.hostTokens >= 4;
+    // A unique KPool4 row can validate and expand four adjacent keys at a time.
+    bool contiguousFirstBody = pooled && end - begin == 1 &&
+        TryUniquePooledRow(input, output, g, batch, begin, scratch, unique);
+    const bool direct = generatedMetadata && !contiguousFirstBody &&
+        TryDirectColumns(input, output, g, batch, begin, end, owner, scratch, missing);
     if (direct) unique = g.topk;
     else {
-        const bool grouped = pooledFour && generatedMetadata &&
+        const bool grouped = contiguousFirstBody || (pooled &&
             TryPooledUnion(input, output, g, batch, begin, end, scratch, unique, sharedColumns,
-                contiguousFirstBody);
+                contiguousFirstBody));
         if (!grouped) {
             FsaA3Dma::Fill32(scratch.hash, hashWords, UINT32_MAX);
             for (uint32_t index = 0; index < (g.width + 31) / 32; ++index) cacheable[index] = UINT32_MAX;

@@ -191,8 +191,12 @@ uint32_t FusedPlannerCores(FsaPlatform::Architecture architecture, const char *s
 {
     auto *platform = platform_ascendc::PlatformAscendCManager::GetInstance(soc);
     TORCH_CHECK(platform && platform->GetCoreNumAic() > 0, "fused Planner requires a valid mixed-core platform");
-    const int64_t work = architecture == FsaPlatform::Architecture::A3 ? rows : batches;
-    return static_cast<uint32_t>(std::min<int64_t>({8, (work + 1) / 2, platform->GetCoreNumAic()}));
+    const int64_t available = platform->GetCoreNumAic();
+    if (architecture == FsaPlatform::Architecture::A3) {
+        // Each mixed block provides two AIV workers for the row and request phases.
+        return static_cast<uint32_t>(std::min((rows + 1) / 2, available));
+    }
+    return static_cast<uint32_t>(std::min<int64_t>({8, (batches + 1) / 2, available}));
 }
 }  // namespace
 void PlannerPrepareFusedRows(at::TensorList i, at::TensorList o, at::TensorList context, at::TensorList cache,

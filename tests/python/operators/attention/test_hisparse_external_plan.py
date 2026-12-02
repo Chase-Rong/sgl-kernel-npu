@@ -150,3 +150,89 @@ def test_hisparse_v4_attention(device, attention_host, heads):
     finally:
         torch.npu.synchronize(device)
         graph.reset()
+
+
+@pytest.mark.parametrize("batch", [17, 36])
+def test_hisparse_v4_kpool4_batch_graph(device, attention_host, batch):
+    from sgl_kernel_npu.hisparse import load_fsa
+    from sgl_kernel_npu.operators.attention import hisparse_fused_attention_three_stage
+
+    from .external_plan_inputs import v4_inputs
+    from .hisparse_attention_inputs import CAPACITY, VISIBLE, attention_data, reference_attention
+
+    host, address = attention_host
+    query, pages = attention_data(host, device, heads=4)
+    query = query.repeat(batch, 1, 1)
+    pages = pages.repeat(batch, 1)
+    inputs = v4_inputs(query, host, address, pages, load_fsa().shared_workspace_bytes())
+    starts = 4 * torch.arange(batch, dtype=torch.int32, device="cpu")[:, None]
+    pools = starts + torch.arange(512, dtype=torch.int32, device="cpu")
+    inputs["metadata_sources"][0] = pools.to(device)
+    inputs["query_lengths"] = inputs["planner_inputs"][5].clone()
+    inputs["input_format"] = 0
+    inputs["pool_size"] = 4
+    graph = torch.npu.NPUGraph()
+
+    owners = torch.arange(1, batch + 1, device="cpu")
+
+    def check(result, selected_pools, visible, misses, union_count):
+        offsets = torch.arange(4, device="cpu")
+        logical = (selected_pools[..., None] * 4 + offsets).flatten(1)
+        tail = torch.arange(visible - visible % 4, visible, device="cpu").expand(batch, -1)
+        logical = torch.cat((logical, tail), dim=1)
+        raw = torch.nn.functional.pad(logical, (0, 3 - tail.shape[1]), value=-1)
+        torch.testing.assert_close(inputs["raw_selection"].cpu().long(), raw)
+        query_cpu, pages_cpu = query.cpu(), pages.cpu()
+        references = [
+            reference_attention(q[None], host, p[None], row)
+            for q, p, row in zip(query_cpu, pages_cpu, logical)
+        ]
+        outputs, keys = zip(*references)
+        torch.testing.assert_close(
+            result.cpu().float(), torch.cat(outputs), rtol=0.025, atol=0.002
+        )
+        plan = inputs["planner_outputs"]
+        assert plan[12].tolist() == [union_count] * batch
+        assert plan[16].count_nonzero().item() == 0
+        assert plan[18][:, :4].tolist() == [[misses, misses, 0, 0]] * batch
+        assert plan[15][:, :union_count].eq(2).all().item()
+        selected = plan[7][:, :union_count].cpu()
+        torch.testing.assert_close(
+            selected.sort(dim=1).values, torch.stack([row.unique() for row in keys])
+        )
+        slots = plan[8][:, :union_count].cpu().long()
+        assert ((0 <= slots) & (slots < CAPACITY)).all().item()
+        assert (slots.sort(dim=1).values.diff(dim=1) > 0).all().item()
+        indices = owners[:, None] * CAPACITY + slots
+        resident = inputs["resident_inputs"]
+        torch.testing.assert_close(resident[0][0].cpu()[indices], selected)
+        assert resident[2][0].cpu()[indices].all().item()
+        assert resident[9].count_nonzero().item() == resident[11].count_nonzero().item() == 0
+        assert resident[12].item() == 0
+
+    try:
+        result = hisparse_fused_attention_three_stage(**inputs)
+        check(result, pools, VISIBLE, 2051, 2051)
+        inputs["submission_token"].zero_()
+        with torch.npu.graph(graph):
+            result = hisparse_fused_attention_three_stage(**inputs)
+        graph.replay()
+        check(result, pools, VISIBLE, 0, 2051)
+        shifted = pools + 128
+        inputs["metadata_sources"][0].copy_(shifted)
+        inputs["metadata_sources"][2].fill_(VISIBLE)
+        inputs["query_lengths"].fill_(VISIBLE + 1)
+        inputs["planner_inputs"][5].fill_(VISIBLE + 1)
+        graph.replay()
+        check(result, shifted, VISIBLE + 1, 512, 2048)
+        graph.replay()
+        check(result, shifted, VISIBLE + 1, 0, 2048)
+        shifted[:, 1] = shifted[:, 0]
+        inputs["metadata_sources"][0].copy_(shifted)
+        graph.replay()
+        check(result, shifted, VISIBLE + 1, 0, 2044)
+        row_union = inputs["planner_outputs"][6]
+        torch.testing.assert_close(row_union[:, :4], row_union[:, 4:8])
+    finally:
+        torch.npu.synchronize(device)
+        graph.reset()

@@ -16,12 +16,13 @@ from .hisparse_attention_inputs import (
 def v4_inputs(query, host, address, pages, workspace_bytes):
     device = query.device
     int32, int64, boolean = torch.int32, torch.int64, torch.bool
+    batch = query.shape[0]
 
     def tensor(shape, dtype, value=0):
         return torch.full(shape, value, dtype=dtype, device=device)
 
-    # One layer, with owner slot 0 reserved for padding and slot 1 active.
-    owners = 2
+    # One layer, with owner slot 0 reserved for padding.
+    owners = batch + 1
     banks = [tensor((1, owners * CAPACITY + 1), int64, -1)]
     banks.extend(tensor((1, owners * CAPACITY + 1), boolean) for _ in range(3))
     context = [
@@ -47,12 +48,12 @@ def v4_inputs(query, host, address, pages, workspace_bytes):
         directory_control,
     ]
     raw = [
-        tensor((1, TOPK), int64),
-        tensor((1,), int32, 1),
-        tensor((1,), int64, 1),
-        tensor((1, TOPK), boolean),
-        tensor((1, 1, TOPK), int32),
-        tensor((1,), int32, VISIBLE),
+        tensor((batch, TOPK), int64),
+        torch.arange(1, owners, dtype=int32, device=device),
+        torch.arange(1, owners, dtype=int64, device=device),
+        tensor((batch, TOPK), boolean),
+        tensor((batch, 1, TOPK), int32),
+        tensor((batch,), int32, VISIBLE),
         *(bank[0, :-1].view(owners, CAPACITY) for bank in banks),
         in_flight,
         blocked,
@@ -63,44 +64,44 @@ def v4_inputs(query, host, address, pages, workspace_bytes):
     # output storage, in the order validated by PlannerPrepareCommon.
     width = 4096
     plan = [
-        tensor((1, TOPK), int64),
-        *(tensor((1, TOPK), boolean) for _ in range(3)),
-        tensor((1,), int64),
-        tensor((1,), int32),
-        tensor((1, TOPK), int32),
-        tensor((1, width), int64),
-        tensor((1, width), int32),
-        tensor((1, width), int32),
-        tensor((1, width), boolean),
-        tensor((1, width), boolean),
-        tensor((1,), int32),
-        tensor((1,), boolean),
-        tensor((1, CAPACITY), int64),
-        tensor((1, width), int32),
-        tensor((1,), int32),
-        tensor((1, 9), int64),
-        tensor((1, 8), int64),
-        tensor((1, 1, TOPK), int32),
-        tensor((1, 16400), torch.int16),
-        tensor((1, CAPACITY // PAGE), int32),
-        tensor((1, 1, (TOPK + 8) // 8 * 8), int32),
+        tensor((batch, TOPK), int64),
+        *(tensor((batch, TOPK), boolean) for _ in range(3)),
+        tensor((batch,), int64),
+        tensor((batch,), int32),
+        tensor((batch, TOPK), int32),
+        tensor((batch, width), int64),
+        tensor((batch, width), int32),
+        tensor((batch, width), int32),
+        tensor((batch, width), boolean),
+        tensor((batch, width), boolean),
+        tensor((batch,), int32),
+        tensor((batch,), boolean),
+        tensor((batch, CAPACITY), int64),
+        tensor((batch, width), int32),
+        tensor((batch,), int32),
+        tensor((batch, 9), int64),
+        tensor((batch, 8), int64),
+        tensor((batch, 1, TOPK), int32),
+        tensor((batch, 16400), torch.int16),
+        tensor((batch, CAPACITY // PAGE), int32),
+        tensor((batch, 1, (TOPK + 8) // 8 * 8), int32),
     ]
     lease = [
         tensor((owners,), boolean),
         *(tensor((owners,), int64) for _ in range(4)),
         tensor((owners,), boolean),
-        tensor((1,), int64),
-        tensor((1, width), int64),
-        tensor((1, width), int64),
-        tensor((1, width), boolean),
-        tensor((1,), int32),
+        tensor((batch,), int64),
+        tensor((batch, width), int64),
+        tensor((batch, width), int64),
+        tensor((batch, width), boolean),
+        tensor((batch,), int32),
     ]
     adapters = [
-        tensor((1, 9), int64),
-        tensor((1,), int64),
-        tensor((1,), int32),
-        tensor((1, 1, TOPK), int32),
-        tensor((1, TOPK), int32),
+        tensor((batch, 9), int64),
+        tensor((batch,), int64),
+        tensor((batch,), int32),
+        tensor((batch, 1, TOPK), int32),
+        tensor((batch, TOPK), int32),
         tensor((owners,), boolean),
     ]
     return dict(
@@ -124,20 +125,20 @@ def v4_inputs(query, host, address, pages, workspace_bytes):
         instance=1,
         scale=SCALE,
         metadata_sources=[
-            selected_tokens(0).to(device),
+            selected_tokens(0).repeat(batch, 1).to(device),
             pages,
-            tensor((1,), int64, VISIBLE - 1),
+            tensor((batch,), int64, VISIBLE - 1),
             tensor((owners,), int64, 1),
             tensor((), int64, 1),
         ],
         mutable_tail=0,
         query_lengths=tensor((0,), int32),
-        prepared_owners=tensor((1,), int64),
-        gathered_versions=tensor((1,), int64),
+        prepared_owners=tensor((batch,), int64),
+        gathered_versions=tensor((batch,), int64),
         input_format=1,
         pool_size=1,
-        real_rows=1,
+        real_rows=batch,
         short_sequence_threshold=0,
-        raw_selection=tensor((1, TOPK), int32),
+        raw_selection=tensor((batch, TOPK), int32),
         submission_token=torch.zeros((1,), dtype=int32, device="cpu"),
     )
