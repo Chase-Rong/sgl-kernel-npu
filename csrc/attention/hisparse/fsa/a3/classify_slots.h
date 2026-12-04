@@ -26,7 +26,7 @@ __aicore__ inline bool PackBits(LocalTensor<uint8_t> flags,
 
 template<class Scratch>
 __aicore__ inline bool Classify(Scratch scratch, uint32_t count,
-    int32_t capacity, uint32_t &missing) {
+    int32_t capacity, uint32_t &missing, bool protectAllHits = false) {
     if (count > kColumns || capacity <= 0 || uint32_t(capacity) > kCapacity) return false;
     if (count == 0) { missing = 0; return true; }
     auto slots = reinterpret_cast<__ubuf__ const int32_t *>(scratch.Integers().GetPhyAddr());
@@ -78,7 +78,7 @@ __aicore__ inline bool Classify(Scratch scratch, uint32_t count,
         uint32_t outsideHitRange = 0;
         for (uint32_t index = 0; index < count; ++index)
             outsideHitRange |= uint32_t(slots[index]) >= uint32_t(capacity);
-        if (outsideHitRange == 0) {
+        if (outsideHitRange == 0 && !protectAllHits) {
             missing = 0;
             return true;
         }

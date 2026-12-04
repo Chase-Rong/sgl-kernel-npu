@@ -83,6 +83,10 @@ extern "C" __global__ __aicore__ void external_plan_prepare_fused(
         expected, nativeOwners, nativeRows, nativeLogical, nativeUnion, layerId};
 
     auto prepared = reinterpret_cast<__gm__ int32_t *>(membership) + 3072;
+    const bool groupedKPool4 = K == 2051 &&
+        (inputFormat == static_cast<uint32_t>(FsaPlannerInput::Format::Token) ||
+            (inputFormat == static_cast<uint32_t>(FsaPlannerInput::Format::Pooled) &&
+                poolSize == 4 && sourceColumns == 512));
 
     // Each metadata executor expands its source once, writes the unfiltered
     // selection, and reuses that value for metadata. Identity adoption runs once.
@@ -177,62 +181,115 @@ extern "C" __global__ __aicore__ void external_plan_prepare_fused(
     SyncAll<false>();
     if (FsaA3Control::IsExecutor()) FsaA3Control::Flush(keys);
 
-    if ASCEND_IS_AIV {
-        TPipe pipe;
-        TBuf<TPosition::VECCALC> hashBuffer, scratchBuffer;
-        const uint32_t hashWords = FsaA3CompactDirectory::LookupScratchWords(W, C, directoryWidth);
-        pipe.InitBuffer(hashBuffer, hashWords * sizeof(uint32_t));
-        pipe.InitBuffer(scratchBuffer, FsaA3ClosedPlan::kWorkspaceBytes);
-        FsaA3ClosedPlan::Scratch scratch{hashBuffer.Get<uint32_t>(), scratchBuffer.Get<uint8_t>()};
-        FsaA3ClosedPlan::Inputs inputs{
-            (__gm__ const int64_t *)keys, (__gm__ const int32_t *)ends,
-            (__gm__ const int64_t *)owners, (__gm__ const bool *)stable,
-            (__gm__ const int32_t *)logical, (__gm__ const int32_t *)lengths,
-            (__gm__ const int64_t *)identity, (__gm__ const bool *)allocated,
-            (__gm__ const bool *)payload, (__gm__ const bool *)reusable,
-            (__gm__ const int32_t *)inflight, (__gm__ const bool *)blocked,
-            (__gm__ const int8_t *)release, (__gm__ const int64_t *)generation,
-            (__gm__ const int64_t *)mappingEpoch, (__gm__ const int64_t *)plannerVersion,
-            (__gm__ const int64_t *)leaseSerialInput, (__gm__ const int32_t *)directoryEntries,
-            (__gm__ const int64_t *)directoryControl};
-        FsaA3ClosedPlan::Outputs outputs{
-            (__gm__ int64_t *)unionKeys, (__gm__ int32_t *)unionSlots,
-            (__gm__ int32_t *)unionOwners, (__gm__ bool *)unionMiss, (__gm__ bool *)unionCache,
-            (__gm__ int32_t *)counts, (__gm__ bool *)overflow, (__gm__ int64_t *)victims,
-            (__gm__ int32_t *)ready, (__gm__ int32_t *)status, (__gm__ int64_t *)completion,
-            (__gm__ int64_t *)counters, (__gm__ int32_t *)rowUnion, (__gm__ int32_t *)safe,
-            (__gm__ int16_t *)membership, (__gm__ int32_t *)selectionTable,
-            (__gm__ int32_t *)selectionStatus, (__gm__ int32_t *)rowRequests};
-        const FsaA3ClosedPlan::Geometry geometry{B, T, K, W, C, Q, R, S, directoryWidth, hostTokens};
-        for (uint32_t batch = GetBlockIdx(); batch < B; batch += GetBlockNum() * 2) {
-            bool success = false;
-            if (header == nullptr && FsaA3DirectoryDma::Ensure(inputs, geometry, batch, scratch))
-                success = FsaA3ClosedPlan::TryPrepare(inputs, outputs, geometry, batch, scratch, true,
-                    inputFormat == static_cast<uint32_t>(FsaPlannerInput::Format::Pooled) &&
-                        poolSize == 4 && sourceColumns == 512);
-            if (success && mutableTail != 0)
-                success = FsaA3ClosedPlan::InvalidateMutable(inputs, outputs, geometry, batch, scratch);
-            int32_t preparation = success;
-            bool prepareData = B > 1;
-            if (success && B == 1) {
-                auto mode = scratch.Small().ReinterpretCast<int32_t>();
-                FsaA3Dma::Load(mode, reinterpret_cast<__gm__ const int32_t *>(membership) +
-                    2 * B + batch, 1);
-                prepareData = FsaA3ClosedPlan::Pointer(mode)[0] !=
-                    (FsaPreparedPlan::kPreparedMagic | FsaPreparedPlan::kReadOnly);
+    constexpr uint32_t partitions = FsaA3ParallelLookup::kWorkers;
+    const bool parallel = groupedKPool4 && B <= 4 && R == FsaA3ParallelLookup::kQueryRows &&
+        T == R * B && W >= FsaA3ParallelLookup::kWorkspaceWords && GetBlockNum() * 2 >= B * partitions;
+    const uint32_t passCount = parallel ? 5U : 1U;
+    for (uint32_t pass = 0; pass < passCount; ++pass) {
+        if ASCEND_IS_AIV {
+            const uint32_t worker = GetBlockIdx();
+            const bool probe = pass == 1;
+            const bool encode = pass == 3;
+            const bool sharded = probe || encode;
+            const int32_t pendingState = pass >= 3 ? FsaA3ClosedPlan::kRowsPending : FsaA3ParallelLookup::kPending;
+            const bool participating = sharded ? worker < B * partitions &&
+                prepared[worker / partitions] == pendingState :
+                worker < B && (pass == 0 || prepared[worker] == pendingState);
+            if (participating) {
+                TPipe pipe;
+                TBuf<TPosition::VECCALC> hashBuffer, scratchBuffer;
+                const uint32_t hashWords = FsaA3CompactDirectory::LookupScratchWords(W, C, directoryWidth);
+                pipe.InitBuffer(hashBuffer, hashWords * sizeof(uint32_t));
+                pipe.InitBuffer(scratchBuffer, FsaA3ClosedPlan::kWorkspaceBytes);
+                FsaA3ClosedPlan::Scratch scratch{hashBuffer.Get<uint32_t>(), scratchBuffer.Get<uint8_t>()};
+                FsaA3ClosedPlan::Inputs inputs{
+                    (__gm__ const int64_t *)keys, (__gm__ const int32_t *)ends,
+                    (__gm__ const int64_t *)owners, (__gm__ const bool *)stable,
+                    (__gm__ const int32_t *)logical, (__gm__ const int32_t *)lengths,
+                    (__gm__ const int64_t *)identity, (__gm__ const bool *)allocated,
+                    (__gm__ const bool *)payload, (__gm__ const bool *)reusable,
+                    (__gm__ const int32_t *)inflight, (__gm__ const bool *)blocked,
+                    (__gm__ const int8_t *)release, (__gm__ const int64_t *)generation,
+                    (__gm__ const int64_t *)mappingEpoch, (__gm__ const int64_t *)plannerVersion,
+                    (__gm__ const int64_t *)leaseSerialInput, (__gm__ const int32_t *)directoryEntries,
+                    (__gm__ const int64_t *)directoryControl};
+                FsaA3ClosedPlan::Outputs outputs{
+                    (__gm__ int64_t *)unionKeys, (__gm__ int32_t *)unionSlots,
+                    (__gm__ int32_t *)unionOwners, (__gm__ bool *)unionMiss, (__gm__ bool *)unionCache,
+                    (__gm__ int32_t *)counts, (__gm__ bool *)overflow, (__gm__ int64_t *)victims,
+                    (__gm__ int32_t *)ready, (__gm__ int32_t *)status, (__gm__ int64_t *)completion,
+                    (__gm__ int64_t *)counters, (__gm__ int32_t *)rowUnion, (__gm__ int32_t *)safe,
+                    (__gm__ int16_t *)membership, (__gm__ int32_t *)selectionTable,
+                    (__gm__ int32_t *)selectionStatus, (__gm__ int32_t *)rowRequests};
+                const FsaA3ClosedPlan::Geometry geometry{B, T, K, W, C, Q, R, S, directoryWidth, hostTokens};
+                if (probe) {
+                    FsaA3ParallelLookup::Probe(inputs, outputs, geometry, worker / partitions,
+                        worker % partitions, scratch);
+                } else if (encode) {
+                    FsaA3ClosedPlan::EncodeParallelRow(inputs, outputs, geometry, worker / partitions,
+                        worker % partitions, scratch);
+                } else {
+                    for (uint32_t batch = worker; batch < B; batch += GetBlockNum() * 2) {
+                        const auto requestEnds = reinterpret_cast<__gm__ const int32_t *>(ends);
+                        const int32_t requestStart = batch == 0 ? 0 : requestEnds[batch - 1];
+                        const int64_t queryCount = int64_t(requestEnds[batch]) - requestStart;
+                        const bool smallRequest = B <= 4 && requestStart >= 0 && queryCount > 0 &&
+                            ((T == B && queryCount == 1) || (groupedKPool4 && T <= 16 && queryCount <= 4));
+                        bool pending = false;
+                        bool success = false;
+                        bool rowsPending = false;
+                        if (pass == 4) {
+                            FsaA3ClosedPlan::PublishParallelRows(inputs, outputs, geometry, batch, scratch);
+                            success = true;
+                        } else if (pass == 2) {
+                            success = FsaA3ClosedPlan::FinishParallelClosedPlan(
+                                inputs, outputs, geometry, batch, scratch, groupedKPool4, rowsPending);
+                        } else if ((header == nullptr || smallRequest) &&
+                                   FsaA3DirectoryDma::Ensure(inputs, geometry, batch, scratch)) {
+                            success = FsaA3ClosedPlan::TryPrepare(inputs, outputs, geometry, batch, scratch,
+                                true, groupedKPool4, parallel ? &pending : nullptr);
+                        }
+                        if (pending) {
+                            FsaA3ParallelLookup::Record(prepared + batch, scratch, FsaA3ParallelLookup::kPending);
+                            continue;
+                        }
+                        if (rowsPending) {
+                            FsaA3ParallelLookup::Record(prepared + batch, scratch, FsaA3ClosedPlan::kRowsPending);
+                            continue;
+                        }
+                        if (success && mutableTail != 0)
+                            success = FsaA3ClosedPlan::InvalidateMutable(inputs, outputs, geometry, batch, scratch);
+                        if (success && header != nullptr)
+                            reinterpret_cast<__gm__ int64_t *>(header)[uint64_t(batch) * 9] = 0;
+                        int32_t preparation = success;
+                        bool prepareData = B > 1;
+                        if (success && B == 1) {
+                            auto mode = scratch.Small().ReinterpretCast<int32_t>();
+                            FsaA3Dma::Load(mode, reinterpret_cast<__gm__ const int32_t *>(membership) +
+                                2 * B + batch, 1);
+                            prepareData = FsaA3ClosedPlan::Pointer(mode)[0] !=
+                                (FsaPreparedPlan::kPreparedMagic | FsaPreparedPlan::kReadOnly);
+                        }
+                        if (success && prepareData &&
+                            FsaA3LeaseData::Prepare((__gm__ const int64_t *)unionKeys,
+                                (__gm__ const int32_t *)unionSlots, (__gm__ const bool *)unionCache,
+                                (__gm__ const bool *)unionMiss, (__gm__ const int32_t *)counts,
+                                (__gm__ int64_t *)leaseKeys, (__gm__ int64_t *)leaseSlots,
+                                (__gm__ bool *)leaseCacheable, (__gm__ int32_t *)leaseCounts,
+                                batch, W, C, scratch.memory)) preparation = 2;
+                        reinterpret_cast<__ubuf__ int32_t *>(scratch.Small().GetPhyAddr())[0] = preparation;
+                        FsaA3Dma::Store(prepared + batch, scratch.Small().ReinterpretCast<int32_t>(), 1);
+                    }
+                }
+                pipe.Reset();
             }
-            if (success && prepareData &&
-                FsaA3LeaseData::Prepare((__gm__ const int64_t *)unionKeys,
-                    (__gm__ const int32_t *)unionSlots, (__gm__ const bool *)unionCache,
-                    (__gm__ const bool *)unionMiss, (__gm__ const int32_t *)counts,
-                    (__gm__ int64_t *)leaseKeys, (__gm__ int64_t *)leaseSlots,
-                    (__gm__ bool *)leaseCacheable, (__gm__ int32_t *)leaseCounts,
-                    batch, W, C, scratch.memory)) preparation = 2;
-            reinterpret_cast<__ubuf__ int32_t *>(scratch.Small().GetPhyAddr())[0] = preparation;
-            FsaA3Dma::Store(prepared + batch, scratch.Small().ReinterpretCast<int32_t>(), 1);
+            FsaA3Control::Flush(keys);
         }
-        pipe.Reset();
-        FsaA3Control::Flush(keys);
+        if (pass + 1 < passCount) {
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<false>();
+            if ASCEND_IS_AIV FsaA3Control::Flush(keys);
+        }
     }
     PipeBarrier<PIPE_ALL>();
     SyncAll<false>();
@@ -267,9 +324,7 @@ extern "C" __global__ __aicore__ void external_plan_prepare_fused(
             generation, mappingEpoch, plannerVersion, physicalSnapshot, rowUnionCache,
             unionKeysCache, unionOwnersCache, unionCountCache, header, stats, namespaceTag,
             table, columns, &lease, directoryEntries, directoryControl, directoryWidth,
-            phase,
-            inputFormat == static_cast<uint32_t>(FsaPlannerInput::Format::Pooled) &&
-                poolSize == 4 && sourceColumns == 512, prepared);
+            phase, groupedKPool4, prepared);
         PipeBarrier<PIPE_ALL>();
         if (phase == 1) {
             SyncAll<false>();
