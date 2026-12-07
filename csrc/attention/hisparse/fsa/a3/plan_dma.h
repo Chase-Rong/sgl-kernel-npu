@@ -2,6 +2,7 @@
 
 #include "dma.h"
 #include "resident_directory_kernel.h"
+#include "../../fsa_attention/op_kernel/arch35/fsa_prepared_plan.h"
 
 namespace FsaA3PlanDma {
 using namespace AscendC;
@@ -70,6 +71,45 @@ struct Transfer {
             const uint32_t chunk = count - offset < limit ? count - offset : limit;
             FsaA3Dma::Store(destination + offset, local, chunk);
             offset += chunk;
+        }
+    }
+
+    __aicore__ inline void ClearEmptyUnion(
+        __gm__ int64_t *keys, __gm__ int32_t *slots, __gm__ int32_t *owners,
+        __gm__ bool *miss, __gm__ bool *cacheable, __gm__ int32_t *ready, uint32_t width) {
+        auto words = memory.ReinterpretCast<uint32_t>();
+        FsaA3Dma::Fill32(words, 2 * width, UINT32_MAX);
+        FsaA3Dma::Store(keys, words.ReinterpretCast<int64_t>(), width);
+        FsaA3Dma::Store(slots, words.ReinterpretCast<int32_t>(), width);
+        FsaA3Dma::Store(owners, words.ReinterpretCast<int32_t>(), width);
+        FsaA3Dma::Fill32(words, width, 0);
+        FsaA3Dma::Store(ready, words.ReinterpretCast<int32_t>(), width);
+        FsaA3Dma::Store(reinterpret_cast<__gm__ uint8_t *>(miss), memory, width);
+        FsaA3Dma::Store(reinterpret_cast<__gm__ uint8_t *>(cacheable), memory, width);
+    }
+
+    __aicore__ inline void ClearPaddingRows(
+        __gm__ int64_t *rowSlots, __gm__ int32_t *rowUnion, __gm__ int32_t *safe,
+        __gm__ int16_t *membership, uint32_t firstRow, uint32_t lastRow, uint32_t columns) {
+        if (firstRow == lastRow) return;
+        constexpr uint32_t maxTileEntries = 8192;
+        const uint64_t base = uint64_t(firstRow) * columns;
+        const uint32_t entries = (lastRow - firstRow) * columns;
+        const uint32_t tileEntries = entries < maxTileEntries ? entries : maxTileEntries;
+        auto words = memory.ReinterpretCast<uint32_t>();
+        FsaA3Dma::Fill32(words, 2 * tileEntries, UINT32_MAX);
+        for (uint32_t offset = 0; offset < entries; offset += tileEntries) {
+            const uint32_t remaining = entries - offset;
+            const uint32_t count = remaining < tileEntries ? remaining : tileEntries;
+            FsaA3Dma::Store(rowSlots + base + offset, words.ReinterpretCast<int64_t>(), count);
+            FsaA3Dma::Store(rowUnion + base + offset, words.ReinterpretCast<int32_t>(), count);
+            FsaA3Dma::Store(safe + base + offset, words.ReinterpretCast<int32_t>(), count);
+        }
+        FsaA3Dma::Fill32(words, (columns + 1) / 2, 0);
+        for (uint32_t row = firstRow; row < lastRow; ++row) {
+            const uint64_t offset = uint64_t(row) * FsaPreparedPlan::kMembershipInt16Stride +
+                FsaPreparedPlan::kControlInt16Offset - columns;
+            FsaA3Dma::Store(membership + offset, words.ReinterpretCast<int16_t>(), columns);
         }
     }
 

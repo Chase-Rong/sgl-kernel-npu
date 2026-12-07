@@ -236,3 +236,69 @@ def test_hisparse_v4_kpool4_batch_graph(device, attention_host, batch):
     finally:
         torch.npu.synchronize(device)
         graph.reset()
+
+
+def test_hisparse_v4_verify_replay_with_expanded_pool_and_mixed_tokens(
+    device, attention_host
+):
+    from sgl_kernel_npu.hisparse import load_fsa
+    from sgl_kernel_npu.operators.attention import hisparse_fused_attention_three_stage
+
+    from .external_plan_inputs import v4_inputs
+    from .hisparse_attention_inputs import (
+        VISIBLE,
+        attention_data,
+        reference_attention,
+        selected_tokens,
+    )
+
+    routes = 4
+    host, address = attention_host
+    query, pages = attention_data(host, device, heads=16)
+    query = query.repeat(routes, 1, 1)
+    inputs = v4_inputs(
+        query, host, address, pages, load_fsa().shared_workspace_bytes(), routes=routes
+    )
+    shared = selected_tokens(0).repeat(routes, 1)
+    expanded = torch.cat([selected_tokens(offset) for offset in (0, 256, 512, 768)])
+    mixed = expanded.clone()
+    mixed[0, :4] = mixed[0, :4].roll(1)
+    source = inputs["metadata_sources"][0]
+    graph = torch.npu.NPUGraph()
+    ends = torch.arange(VISIBLE - routes + 1, VISIBLE + 1, device="cpu")
+    inputs["metadata_sources"][2].copy_(ends - 1)
+
+    try:
+        source.copy_(shared)
+        hisparse_fused_attention_three_stage(**inputs)
+        inputs["submission_token"].zero_()
+        with torch.npu.graph(graph):
+            result = hisparse_fused_attention_three_stage(**inputs)
+        for selection in (shared, expanded, mixed, shared):
+            source.copy_(selection)
+            graph.replay()
+            reference = [
+                reference_attention(query[row : row + 1], host, pages, ids[ids < end])
+                for row, (ids, end) in enumerate(zip(selection, ends))
+            ]
+            expected, physical = zip(*reference)
+            torch.testing.assert_close(
+                result.cpu().float(), torch.cat(expected), rtol=0.025, atol=0.002
+            )
+            plan = inputs["planner_outputs"]
+            unique = torch.cat(physical).unique()
+            assert plan[12].item() == unique.numel()
+            torch.testing.assert_close(
+                plan[7][0, : unique.numel()].cpu().sort().values, unique
+            )
+            assert plan[16].item() == 0
+            resident = inputs["resident_inputs"]
+            assert (
+                resident[9].count_nonzero().item()
+                == resident[11].count_nonzero().item()
+                == 0
+            )
+            assert resident[12].item() == 0
+    finally:
+        torch.npu.synchronize(device)
+        graph.reset()

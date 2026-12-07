@@ -165,9 +165,9 @@ __aicore__ inline void Acquire(
             seq[2 * B + batch] = kPreparedMagic | (invalid ? kInvalid : kReadOnly);
         }
     }
-    if (nativeLogical == nullptr && nativeUnion == nullptr && active) {
+    if (nativeLogical == nullptr && nativeUnion == nullptr && (active || begin == end)) {
         for (uint32_t row = begin + lane; row < clearEnd; row += 1U)
-            nativeRows[row] = row < end && rowBatch[row] == static_cast<int32_t>(batch) ?
+            nativeRows[row] = active && row < end && rowBatch[row] == static_cast<int32_t>(batch) ?
                 static_cast<int32_t>(batch) : -1;
     } else {
     for (uint32_t offset = lane; offset < (clearEnd - begin) * K; offset += 1U) {

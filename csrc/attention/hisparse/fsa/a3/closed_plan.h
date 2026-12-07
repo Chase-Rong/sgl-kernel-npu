@@ -9,6 +9,7 @@
 #include "miss_compact.h"
 #include "victim_blocks.h"
 #include "classify_slots.h"
+#include "parallel_lookup.h"
 #include "../../fsa_attention/op_kernel/arch35/fsa_prepared_plan.h"
 
 namespace FsaA3ClosedPlan {
@@ -21,6 +22,10 @@ constexpr uint32_t kIndexBits = 14;
 constexpr uint32_t kIndexMask = (1U << kIndexBits) - 1;
 constexpr uint32_t kMissing = 1U << 16;
 constexpr uint32_t kPooledBodyColumns = 2048;
+constexpr uint32_t kRowWorkStride = 8;
+constexpr uint32_t kRowWorkWords = (FsaA3ParallelLookup::kQueryRows + 1) * kRowWorkStride;
+constexpr int32_t kRowsPending = -2;
+constexpr uint32_t kIndependentRows = 1U << 2;
 
 struct Inputs {
     __gm__ const int64_t *physical;
@@ -388,9 +393,33 @@ __aicore__ inline uint32_t PooledColumn(uint32_t unit) {
     return unit < 512 ? unit * 4 : 2048 + unit - 512;
 }
 
-__aicore__ inline uint32_t PooledHash(int64_t key, uint32_t width) {
-    return ResidentDirectory::KeyHash(key) ^ (width == 4 ? 0x9e3779b9U : 0x85ebca6bU);
+__aicore__ inline uint32_t PooledHash(int64_t key) {
+    return ResidentDirectory::KeyHash(key) ^ 0x9e3779b9U;
 }
+
+__aicore__ inline void ClearUnstableQuad(__ubuf__ uint32_t *cacheable,
+    __ubuf__ const uint8_t *stable, uint32_t column, uint32_t index) {
+    const auto words = reinterpret_cast<__ubuf__ const uint32_t *>(stable);
+    if (words[column / 4] == 0x01010101U) return;
+    for (uint32_t lane = 0; lane < 4; ++lane) {
+        if (stable[column + lane]) continue;
+        const uint32_t selected = index + lane;
+        cacheable[selected / 32] &= ~(1U << (selected % 32));
+    }
+}
+
+struct PooledTailQuads {
+    static constexpr uint32_t kBuckets = 32;
+    __ubuf__ int64_t *keys;
+    __ubuf__ uint32_t *lanes;
+
+    __aicore__ inline uint32_t Find(int64_t key, uint32_t hash) const {
+        uint32_t bucket = hash & (kBuckets - 1);
+        while (keys[bucket] != -1 && keys[bucket] != key)
+            bucket = (bucket + 1) & (kBuckets - 1);
+        return bucket;
+    }
+};
 
 __aicore__ inline bool ReusePooledBody(Scratch scratch, __ubuf__ uint32_t *destination,
     __ubuf__ const uint32_t *source) {
@@ -426,7 +455,7 @@ __aicore__ inline void GeneratePooledBodyMetadata(Scratch scratch, int32_t rowOf
 __aicore__ inline uint32_t FindPooledQuad(const __ubuf__ int64_t *keys,
     const __ubuf__ uint32_t *quads, uint32_t buckets, int64_t key) {
     const uint32_t mask = buckets - 1;
-    uint32_t bucket = PooledHash(key, 4) & mask;
+    uint32_t bucket = PooledHash(key) & mask;
     while (quads[bucket] != UINT32_MAX && keys[quads[bucket]] != key)
         bucket = (bucket + 1) & mask;
     return bucket;
@@ -451,8 +480,7 @@ __aicore__ inline bool TryUniquePooledRow(const Inputs &input, const Outputs &ou
         const int64_t key = keys[column];
         if (key < 0 || (key & 3) != 0 || key > geometry.hostTokens - 4) return false;
         for (uint32_t offset = 1; offset < 4; ++offset)
-            if (keys[column + offset] != key + offset ||
-                stable[column + offset] != stable[column]) return false;
+            if (keys[column + offset] != key + offset) return false;
         const uint32_t bucket = FindPooledQuad(keys, quads, quadBuckets, key);
         if (quads[bucket] != UINT32_MAX) return false;
         quads[bucket] = column;
@@ -472,7 +500,7 @@ __aicore__ inline bool TryUniquePooledRow(const Inputs &input, const Outputs &ou
     FsaA3Dma::Fill32(scratch.Cacheable(), (geometry.width + 31) / 32, UINT32_MAX);
     auto cacheable = Pointer(scratch.Cacheable());
     for (uint32_t column = 0; column < kPooledBodyColumns; column += 4)
-        if (!stable[column]) cacheable[column / 32] &= ~(15U << (column % 32));
+        ClearUnstableQuad(cacheable, stable, column, column);
     GeneratePooledBodyMetadata(scratch, int32_t(rowOffset));
     auto map = Pointer(scratch.Map());
     auto owners = Pointer(scratch.Integers());
@@ -495,17 +523,38 @@ __aicore__ inline bool TryUniquePooledRow(const Inputs &input, const Outputs &ou
 
 __aicore__ inline bool TryPooledUnion(const Inputs &input, const Outputs &output,
     const Geometry &geometry, uint32_t batch, uint32_t begin, uint32_t end,
-    Scratch scratch, uint32_t &unique, bool &sharedColumns, bool &contiguousFirstBody) {
+    Scratch scratch, uint32_t &unique, bool &sharedColumns, bool &contiguousFirstBody, bool &reusedBody) {
     constexpr uint32_t unitsPerRow = 515;
     constexpr uint32_t mapStride = 520;
     constexpr uint32_t representative = 1U << 31;
-    const uint32_t units = (end - begin) * unitsPerRow;
+    constexpr uint32_t splitQuad = 1U << 30;
+    const uint32_t rows = end - begin;
+    const uint32_t units = rows * unitsPerRow;
     uint32_t hashSize = 2;
     while (hashSize < 2 * units) hashSize *= 2;
-    if (hashSize + (end - begin) * mapStride > 2 * geometry.width) return false;
+    const uint32_t keysOffset = hashSize + rows * mapStride;
+    if (keysOffset + 2 * units > 2 * geometry.width) return false;
     auto hash = Pointer(scratch.hash);
     auto mappings = hash + hashSize;
+    auto groupKeys = Pointer(scratch.hash[keysOffset].ReinterpretCast<int64_t>());
     auto cacheable = Pointer(scratch.Cacheable());
+    auto tailScratch = scratch.Protected();
+    PooledTailQuads tailQuads{Pointer(tailScratch.ReinterpretCast<int64_t>()),
+        Pointer(tailScratch[PooledTailQuads::kBuckets * 2])};
+    FsaA3Dma::Fill32(tailScratch, PooledTailQuads::kBuckets * 6, UINT32_MAX);
+    uint64_t tailFilter = 0;
+    for (uint32_t row = begin; row < end; ++row) {
+        FsaA3Dma::Load(scratch.Keys(), input.physical + uint64_t(row) * geometry.topk +
+            kPooledBodyColumns, geometry.topk - kPooledBodyColumns);
+        const auto tail = Pointer(scratch.Keys());
+        for (uint32_t column = 0; column < geometry.topk - kPooledBodyColumns; ++column) {
+            if (tail[column] < 0) continue;
+            const int64_t base = tail[column] & ~int64_t{3};
+            const uint32_t groupHash = PooledHash(base);
+            tailFilter |= uint64_t{1} << (groupHash & 63U);
+            tailQuads.keys[tailQuads.Find(base, groupHash)] = base;
+        }
+    }
     FsaA3Dma::Fill32(scratch.hash, hashSize, UINT32_MAX);
     for (uint32_t index = 0; index < (geometry.width + 31) / 32; ++index)
         cacheable[index] = UINT32_MAX;
@@ -514,6 +563,7 @@ __aicore__ inline bool TryPooledUnion(const Inputs &input, const Outputs &output
     uint32_t bodyReferences[6];
     bool shared = true;
     bool firstBody = false;
+    const uint32_t limit = geometry.width < geometry.capacity ? geometry.width : geometry.capacity;
     for (uint32_t row = begin; row < end; ++row) {
         const uint64_t rowOffset = uint64_t(row) * geometry.topk;
         FsaA3Dma::Load(scratch.Keys(), input.physical + rowOffset, geometry.topk);
@@ -522,6 +572,7 @@ __aicore__ inline bool TryPooledUnion(const Inputs &input, const Outputs &output
         const auto stable = Pointer(scratch.Stability());
         const bool reused = referenceRow != UINT32_MAX && ReusePooledBody(scratch,
             mappings + (row - begin) * mapStride, mappings + (referenceRow - begin) * mapStride);
+        reusedBody |= reused;
         bodyReferences[row - begin] = reused ? referenceRow : UINT32_MAX;
         for (uint32_t unit = reused ? 512 : 0; unit < unitsPerRow; ++unit) {
             const uint32_t column = PooledColumn(unit);
@@ -529,23 +580,45 @@ __aicore__ inline bool TryPooledUnion(const Inputs &input, const Outputs &output
             const uint32_t occurrence = (row - begin) * unitsPerRow + unit;
             const uint32_t mapPosition = (row - begin) * mapStride + unit;
             const int64_t key = keys[column];
+            groupKeys[occurrence] = key;
             if (key < -1 || key >= geometry.hostTokens ||
                 (width == 4 && key >= 0 && ((key & 3) != 0 || key > geometry.hostTokens - 4)))
                 return false;
             for (uint32_t offset = 1; offset < width; ++offset)
-                if (keys[column + offset] != (key < 0 ? -1 : key + offset) ||
-                    stable[column + offset] != stable[column]) return false;
-            if (row != begin && input.physical[uint64_t(begin) * geometry.topk + column] != key)
+                if (keys[column + offset] != (key < 0 ? -1 : key + offset)) return false;
+            if (row != begin && groupKeys[unit] != key)
                 shared = false;
             mappings[mapPosition] = UINT32_MAX;
             if (key < 0) continue;
-            uint32_t bucket = PooledHash(key, width) & (hashSize - 1);
+            const uint32_t firstLane = uint32_t(key) & 3U;
+            const int64_t base = key - firstLane;
+            const uint32_t groupHash = PooledHash(base);
+            if ((tailFilter & (uint64_t{1} << (groupHash & 63U))) != 0) {
+                const uint32_t quad = tailQuads.Find(base, groupHash);
+                if (tailQuads.keys[quad] == base) {
+                    mappings[mapPosition] = splitQuad | quad;
+                    for (uint32_t offset = 0; offset < width; ++offset) {
+                        const uint32_t positionInQuad = quad * 4 + firstLane + offset;
+                        uint32_t lane = tailQuads.lanes[positionInQuad];
+                        if (lane == UINT32_MAX) {
+                            if (count == limit) return false;
+                            const uint32_t position = (row - begin) * geometry.topk + column + offset;
+                            lane = count++ | (position << kIndexBits);
+                            tailQuads.lanes[positionInQuad] = lane;
+                        }
+                        const uint32_t selected = lane & kIndexMask;
+                        if (!stable[column + offset])
+                            cacheable[selected / 32] &= ~(1U << (selected % 32));
+                    }
+                    continue;
+                }
+            }
+            uint32_t bucket = groupHash & (hashSize - 1);
             bool found = false;
             for (uint32_t probe = 0; probe < hashSize; ++probe) {
                 const uint32_t previous = hash[bucket];
                 if (previous == UINT32_MAX) {
-                    if (count + width > geometry.width || count + width > geometry.capacity)
-                        return false;
+                    if (count + width > limit) return false;
                     mappings[mapPosition] = count | representative;
                     hash[bucket] = occurrence;
                     count += width;
@@ -553,10 +626,7 @@ __aicore__ inline bool TryPooledUnion(const Inputs &input, const Outputs &output
                     break;
                 }
                 const uint32_t previousUnit = previous % unitsPerRow;
-                const uint32_t previousWidth = previousUnit < 512 ? 4 : 1;
-                const uint64_t previousPosition = uint64_t(begin + previous / unitsPerRow) *
-                    geometry.topk + PooledColumn(previousUnit);
-                if (previousWidth == width && input.physical[previousPosition] == key) {
+                if (groupKeys[previous] == key) {
                     mappings[mapPosition] = mappings[previous / unitsPerRow * mapStride + previousUnit] & ~representative;
                     found = true;
                     break;
@@ -565,33 +635,12 @@ __aicore__ inline bool TryPooledUnion(const Inputs &input, const Outputs &output
             }
             if (!found) return false;
             const uint32_t selected = mappings[mapPosition] & ~representative;
-            if (!stable[column])
-                for (uint32_t offset = 0; offset < width; ++offset)
-                    cacheable[(selected + offset) / 32] &= ~(1U << ((selected + offset) % 32));
+            ClearUnstableQuad(cacheable, stable, column, selected);
         }
         if (row == begin) firstBody = count >= kPooledBodyColumns;
         if (!reused && row + 1 < end && AllStableColumns(scratch, 2048)) {
             FsaA3Dma::Load(scratch.Allocated().ReinterpretCast<int64_t>(), input.physical + rowOffset, 2048);
             referenceRow = row;
-        }
-    }
-    for (uint32_t row = begin; row < end; ++row) {
-        FsaA3Dma::Load(scratch.Keys(), input.physical + uint64_t(row) * geometry.topk, geometry.topk);
-        const auto keys = Pointer(scratch.Keys());
-        for (uint32_t unit = 512; unit < unitsPerRow; ++unit) {
-            const int64_t key = keys[PooledColumn(unit)];
-            if (key < 0) continue;
-            const int64_t quad = key - (key & 3);
-            uint32_t bucket = PooledHash(quad, 4) & (hashSize - 1);
-            for (uint32_t probe = 0; probe < hashSize; ++probe) {
-                const uint32_t previous = hash[bucket];
-                if (previous == UINT32_MAX) break;
-                const uint32_t previousUnit = previous % unitsPerRow;
-                if (previousUnit < 512 && input.physical[
-                    uint64_t(begin + previous / unitsPerRow) * geometry.topk +
-                    PooledColumn(previousUnit)] == quad) return false;
-                bucket = (bucket + 1) & (hashSize - 1);
-            }
         }
     }
     const uint64_t unionBase = uint64_t(batch) * geometry.width;
@@ -616,6 +665,19 @@ __aicore__ inline bool TryPooledUnion(const Inputs &input, const Outputs &output
             const bool fresh = value != UINT32_MAX && (value & representative) != 0;
             const int32_t selected = value == UINT32_MAX ? -1 : int32_t(value & ~representative);
             const int64_t key = keys[column];
+            if (value != UINT32_MAX && (value & splitQuad) != 0) {
+                const uint32_t quad = value & ~splitQuad;
+                const uint32_t laneBase = quad * 4 + (uint32_t(key) & 3U);
+                for (uint32_t offset = 0; offset < width; ++offset) {
+                    const uint32_t lane = tailQuads.lanes[laneBase + offset];
+                    map[column + offset] = int32_t(lane & kIndexMask);
+                    if ((lane >> kIndexBits) == (row - begin) * geometry.topk + column + offset) {
+                        keys[added] = key + offset;
+                        owners[added++] = rowOffset + column + offset;
+                    }
+                }
+                continue;
+            }
             for (uint32_t offset = 0; offset < width; ++offset) {
                 map[column + offset] = selected < 0 ? -1 : selected + offset;
                 if (fresh) {
@@ -635,9 +697,14 @@ __aicore__ inline bool TryPooledUnion(const Inputs &input, const Outputs &output
     return true;
 }
 
+__aicore__ inline bool FinishClosedPlan(const Inputs &input, const Outputs &output,
+    const Geometry &g, uint32_t batch, Scratch scratch, uint32_t begin, uint32_t end,
+    uint32_t owner, int64_t length, uint32_t unique, uint32_t missing, bool direct,
+    bool sparsePack, bool sharedColumns, bool contiguousFirstBody, bool pooledFour, bool deferRows = false);
+
 __aicore__ inline bool TryPrepare(const Inputs &input, const Outputs &output,
     const Geometry &g, uint32_t batch, Scratch scratch, bool generatedMetadata = false,
-    bool pooledFour = false) {
+    bool pooledFour = false, bool *pending = nullptr) {
     using namespace FsaPreparedPlan;
     int32_t previous = 0;
     for (uint32_t index = 0; index < g.batches; ++index) {
@@ -679,9 +746,10 @@ __aicore__ inline bool TryPrepare(const Inputs &input, const Outputs &output,
         TryDirectColumns(input, output, g, batch, begin, end, owner, scratch, missing);
     if (direct) unique = g.topk;
     else {
+        bool reusedBody = false;
         const bool grouped = contiguousFirstBody || (pooled &&
             TryPooledUnion(input, output, g, batch, begin, end, scratch, unique, sharedColumns,
-                contiguousFirstBody));
+                contiguousFirstBody, reusedBody));
         if (!grouped) {
             FsaA3Dma::Fill32(scratch.hash, hashWords, UINT32_MAX);
             for (uint32_t index = 0; index < (g.width + 31) / 32; ++index) cacheable[index] = UINT32_MAX;
@@ -756,6 +824,13 @@ __aicore__ inline bool TryPrepare(const Inputs &input, const Outputs &output,
                 FsaA3Dma::Store(output.unionOwners + unionBase + rowBase, scratch.Integers(), added);
             }
         }
+        if (pending != nullptr && end - begin == FsaA3ParallelLookup::kQueryRows && unique > kColumns) {
+            const uint32_t mode = uint32_t(sharedColumns) | (uint32_t(contiguousFirstBody) << 1) |
+                (grouped && !reusedBody ? kIndependentRows : 0U);
+            FsaA3ParallelLookup::Publish(output.ready + unionBase, scratch, {unique, mode});
+            *pending = true;
+            return true;
+        }
         sparsePack = unique != 0 && unique <= kColumns &&
             FsaA3CompactDirectory::Align32(unique * 4) / 4 <= g.width;
         bool scanned = false;
@@ -764,8 +839,10 @@ __aicore__ inline bool TryPrepare(const Inputs &input, const Outputs &output,
             scanned = LookupResidentTile(input, g, owner, unique, scratch,
                 output.unionKeys + unionBase, grouped);
         }
+        const bool tiled = unique > kColumns && FsaA3CompactDirectory::Lookup(input, g, owner,
+            unique, output.unionKeys + unionBase, scratch, true, output.unionSlots + unionBase) > 0;
         for (uint32_t index = 0; index < (g.capacity + 31) / 32; ++index) protectedSlots[index] = 0;
-        const bool localDirectory = !scanned && unique != 0 && g.directoryWidth <= 2 * g.width;
+        const bool localDirectory = !scanned && !tiled && unique != 0 && g.directoryWidth <= 2 * g.width;
         if (localDirectory)
             FsaA3Dma::Load(scratch.hash.ReinterpretCast<int32_t>(),
                 input.directory + uint64_t(owner) * g.directoryWidth, g.directoryWidth);
@@ -773,8 +850,11 @@ __aicore__ inline bool TryPrepare(const Inputs &input, const Outputs &output,
             reinterpret_cast<__ubuf__ const int32_t *>(hash) : nullptr;
         for (uint32_t beginUnion = 0; beginUnion < unique; beginUnion += kColumns) {
             const uint32_t count = unique - beginUnion < kColumns ? unique - beginUnion : kColumns;
-            if (scanned) {
-                if (!FsaA3ClassifySlots::Classify(scratch, count, int32_t(g.capacity), missing)) return false;
+            if (scanned || tiled) {
+                if (tiled) FsaA3Dma::Load(scratch.Integers(), output.unionSlots + unionBase + beginUnion, count);
+                uint32_t tileMissing = 0;
+                if (!FsaA3ClassifySlots::Classify(scratch, count, int32_t(g.capacity), tileMissing, tiled)) return false;
+                missing += tileMissing;
             } else {
                 FsaA3Dma::Load(scratch.Keys(), output.unionKeys + unionBase + beginUnion, count);
                 auto keys = Pointer(scratch.Keys());
@@ -791,13 +871,75 @@ __aicore__ inline bool TryPrepare(const Inputs &input, const Outputs &output,
                     if (!flags[index]) protectedSlots[uint32_t(slot) / 32] |= 1U << (uint32_t(slot) % 32);
                 }
             }
-            FsaA3Dma::Store(output.unionSlots + unionBase + beginUnion, scratch.Integers(), count);
+            if (!tiled) FsaA3Dma::Store(output.unionSlots + unionBase + beginUnion, scratch.Integers(), count);
             FsaA3Dma::Store(reinterpret_cast<__gm__ uint8_t *>(output.unionMiss) + unionBase + beginUnion, scratch.Flags(), count);
             FsaA3ClassifySlots::PackBits(scratch.Flags(), cacheable + beginUnion / 32, count);
             FsaA3Dma::Store(reinterpret_cast<__gm__ uint8_t *>(output.unionCache) + unionBase + beginUnion, scratch.Flags(), count);
         }
 
     }
+    return FinishClosedPlan(input, output, g, batch, scratch, begin, end, owner, length,
+        unique, missing, direct, sparsePack, sharedColumns, contiguousFirstBody, pooledFour);
+}
+
+__aicore__ inline void StoreClosedRowPlan(const Outputs &output, const Geometry &geometry,
+    Scratch scratch, uint32_t batch, uint32_t row, uint32_t owner, bool active) {
+    using namespace FsaPreparedPlan;
+    const uint64_t offset = uint64_t(row) * geometry.topk;
+    if (!active) FsaA3Dma::Store(output.rowUnion + offset, scratch.Map(), geometry.topk);
+    FsaA3Dma::Store(output.safe + offset, scratch.Integers(), geometry.topk);
+    const int64_t membership = int64_t(row) * kMembershipInt16Stride + kControlInt16Offset;
+    FsaA3Dma::Store(output.membership + membership - geometry.topk, scratch.Plan(), geometry.topk);
+    auto header = Pointer(scratch.Small().ReinterpretCast<int16_t>());
+    header[0] = 0x5A4D; header[1] = 0x5A45; header[2] = geometry.topk;
+    header[3] = kControlInt16Offset - geometry.topk; header[4] = active ? owner : 0;
+    header[5] = 0x5A53; header[6] = geometry.capacity; header[7] = 3; header[8] = geometry.width;
+    for (uint32_t index = 9; index < 16; ++index) header[index] = 0;
+    FsaA3Dma::Store(output.membership + membership, scratch.Small().ReinterpretCast<int16_t>(), 16);
+    FillStore(output.selectionTable + uint64_t(row) * (geometry.capacity / 128), scratch.Integers(),
+        geometry.capacity / 128, kColumns, int32_t{0});
+    FillStore(output.selectionStatus + uint64_t(row) * geometry.statusStride, scratch.Integers(), geometry.statusStride,
+        kColumns, int32_t{0});
+    auto reports = reinterpret_cast<__gm__ int32_t *>(output.membership) + int64_t(row) * kMembershipInt32Stride + kReportInt32Offset;
+    FillStore(reports, scratch.Integers(), kReportFields, kColumns, int32_t{0});
+    FillStore(reports + kReportSubblockStride, scratch.Integers(), kReportFields, kColumns, int32_t{0});
+    Pointer(scratch.Integers())[0] = active ? int32_t(batch) : -1;
+    FsaA3Dma::Store(output.rowRequests + row, scratch.Integers(), 1);
+}
+
+__aicore__ inline void PublishClosedPlan(const Outputs &output, const Geometry &geometry,
+    Scratch scratch, uint32_t batch, uint32_t end, int64_t length,
+    uint32_t unique, uint32_t missing, uint32_t occurrenceMisses) {
+    using namespace FsaPreparedPlan;
+    FillStore(output.counters + uint64_t(batch) * 8, scratch.Keys(), 8, kColumns, int64_t{0});
+    FillStore(output.completion + uint64_t(batch) * 9, scratch.Keys(), 9, kColumns, int64_t{-1});
+    Pointer(scratch.Integers())[0] = unique;
+    FsaA3Dma::Store(output.counts + batch, scratch.Integers(), 1);
+    Pointer(scratch.Integers())[0] = 0;
+    FsaA3Dma::Store(output.status + batch, scratch.Integers(), 1);
+    Pointer(scratch.Flags())[0] = 0;
+    FsaA3Dma::Store(reinterpret_cast<__gm__ uint8_t *>(output.overflow) + batch, scratch.Flags(), 1);
+    auto sequence = reinterpret_cast<__gm__ int32_t *>(output.membership);
+    Pointer(scratch.Integers())[0] = end;
+    FsaA3Dma::Store(sequence + batch, scratch.Integers(), 1);
+    Pointer(scratch.Integers())[0] = length;
+    FsaA3Dma::Store(sequence + geometry.batches + batch, scratch.Integers(), 1);
+    Pointer(scratch.Integers())[0] = kPreparedMagic | (missing == 0 ? kReadOnly :
+        occurrenceMisses == missing ? kInlineUnique : kPreloadShared);
+    FsaA3Dma::Store(sequence + 2 * geometry.batches + batch, scratch.Integers(), 1);
+}
+
+__aicore__ inline __gm__ int32_t *RowWork(const Outputs &output, const Geometry &geometry, uint32_t batch) {
+    return output.ready + uint64_t(batch + 1) * geometry.width - kRowWorkWords;
+}
+
+__aicore__ inline bool FinishClosedPlan(const Inputs &input, const Outputs &output,
+    const Geometry &g, uint32_t batch, Scratch scratch, uint32_t begin, uint32_t end,
+    uint32_t owner, int64_t length, uint32_t unique, uint32_t missing, bool direct,
+    bool sparsePack, bool sharedColumns, bool contiguousFirstBody, bool pooledFour, bool deferRows) {
+    auto hash = Pointer(scratch.hash);
+    auto protectedSlots = Pointer(scratch.Protected());
+    const uint64_t unionBase = uint64_t(batch) * g.width;
     const bool readOnlyDirect = direct && missing == 0;
     auto packed = hash;
     if (readOnlyDirect) {
@@ -867,6 +1009,13 @@ __aicore__ inline bool TryPrepare(const Inputs &input, const Outputs &output,
         FillStore(reinterpret_cast<__gm__ uint8_t *>(output.unionCache) + unionBase + unique, scratch.Flags(), tail, kColumns, uint8_t{0});
     }
 
+    if (deferRows) {
+        auto info = scratch.Small().ReinterpretCast<int32_t>();
+        Pointer(info)[0] = unique;
+        Pointer(info)[1] = missing;
+        FsaA3Dma::Store(RowWork(output, g, batch), info, 2);
+        return true;
+    }
     uint32_t occurrenceMisses = 0;
     uint32_t sharedRowMisses = 0;
     uint32_t cachedBodyMisses = 0;
@@ -910,41 +1059,82 @@ __aicore__ inline bool TryPrepare(const Inputs &input, const Outputs &output,
         }
         if (row == begin) sharedRowMisses = rowMisses;
         occurrenceMisses += reusePlan ? sharedRowMisses : rowMisses;
-        if (row >= end) FsaA3Dma::Store(output.rowUnion + offset, scratch.Map(), g.topk);
-        FsaA3Dma::Store(output.safe + offset, scratch.Integers(), g.topk);
-        FsaA3Dma::Store(output.membership + int64_t(row) * kMembershipInt16Stride + kControlInt16Offset - g.topk, scratch.Plan(), g.topk);
-        auto header = Pointer(scratch.Small().ReinterpretCast<int16_t>());
-        header[0] = 0x5A4D; header[1] = 0x5A45; header[2] = g.topk;
-        header[3] = kControlInt16Offset - g.topk; header[4] = row < end ? owner : 0;
-        header[5] = 0x5A53; header[6] = g.capacity; header[7] = 3; header[8] = g.width;
-        for (uint32_t index = 9; index < 16; ++index) header[index] = 0;
-        FsaA3Dma::Store(output.membership + int64_t(row) * kMembershipInt16Stride + kControlInt16Offset,
-            scratch.Small().ReinterpretCast<int16_t>(), 16);
-        FillStore(output.selectionTable + uint64_t(row) * (g.capacity / 128), scratch.Integers(), g.capacity / 128, kColumns, int32_t{0});
-        FillStore(output.selectionStatus + uint64_t(row) * g.statusStride, scratch.Integers(), g.statusStride, kColumns, int32_t{0});
-        auto reports = reinterpret_cast<__gm__ int32_t *>(output.membership) + int64_t(row) * kMembershipInt32Stride + kReportInt32Offset;
-        FillStore(reports, scratch.Integers(), kReportFields, kColumns, int32_t{0});
-        FillStore(reports + kReportSubblockStride, scratch.Integers(), kReportFields, kColumns, int32_t{0});
-        Pointer(scratch.Integers())[0] = row < end ? int32_t(batch) : -1;
-        FsaA3Dma::Store(output.rowRequests + row, scratch.Integers(), 1);
+        StoreClosedRowPlan(output, g, scratch, batch, row, owner, row < end);
     }
-    FillStore(output.counters + uint64_t(batch) * 8, scratch.Keys(), 8, kColumns, int64_t{0});
-    FillStore(output.completion + uint64_t(batch) * 9, scratch.Keys(), 9, kColumns, int64_t{-1});
-    Pointer(scratch.Integers())[0] = unique;
-    FsaA3Dma::Store(output.counts + batch, scratch.Integers(), 1);
-    Pointer(scratch.Integers())[0] = 0;
-    FsaA3Dma::Store(output.status + batch, scratch.Integers(), 1);
-    Pointer(scratch.Flags())[0] = 0;
-    FsaA3Dma::Store(reinterpret_cast<__gm__ uint8_t *>(output.overflow) + batch, scratch.Flags(), 1);
-    auto sequence = reinterpret_cast<__gm__ int32_t *>(output.membership);
-    Pointer(scratch.Integers())[0] = end;
-    FsaA3Dma::Store(sequence + batch, scratch.Integers(), 1);
-    Pointer(scratch.Integers())[0] = length;
-    FsaA3Dma::Store(sequence + g.batches + batch, scratch.Integers(), 1);
-    Pointer(scratch.Integers())[0] = kPreparedMagic | (missing == 0 ? kReadOnly :
-        occurrenceMisses == missing ? kInlineUnique : kPreloadShared);
-    FsaA3Dma::Store(sequence + 2 * g.batches + batch, scratch.Integers(), 1);
+    PublishClosedPlan(output, g, scratch, batch, end, length, unique, missing, occurrenceMisses);
     return true;
+}
+
+__aicore__ inline bool FinishParallelClosedPlan(const Inputs &input, const Outputs &output,
+    const Geometry &g, uint32_t batch, Scratch scratch, bool pooledFour, bool &rowsPending) {
+    auto workspace = output.ready + uint64_t(batch) * g.width;
+    const auto job = FsaA3ParallelLookup::ReadJob(workspace, scratch);
+    uint32_t missing = 0;
+    if (!FsaA3ParallelLookup::Merge(workspace, scratch, g.capacity, job.count, missing))
+        return TryPrepare(input, output, g, batch, scratch, true, pooledFour);
+    const uint32_t begin = batch == 0 ? 0 : input.ends[batch - 1];
+    const uint32_t end = input.ends[batch];
+    const bool deferRows = (job.mode & kIndependentRows) != 0 && (job.mode & 1U) == 0 &&
+        g.width >= (end - begin) * g.topk + kRowWorkWords && (batch + 1 < g.batches || end == g.rows);
+    const bool success = FinishClosedPlan(input, output, g, batch, scratch, begin, end,
+        uint32_t(input.owners[batch]), input.lengths[batch], job.count, missing, false, false,
+        (job.mode & 1U) != 0, (job.mode & 2U) != 0, pooledFour, deferRows);
+    rowsPending = success && deferRows;
+    return success;
+}
+
+__aicore__ inline void EncodeParallelRow(const Inputs &input, const Outputs &output,
+    const Geometry &geometry, uint32_t batch, uint32_t worker, Scratch scratch) {
+    const uint32_t row = (batch == 0 ? 0 : input.ends[batch - 1]) + worker;
+    const uint64_t offset = uint64_t(row) * geometry.topk;
+    const uint64_t unionBase = uint64_t(batch) * geometry.width;
+    const auto work = RowWork(output, geometry, batch);
+    auto info = scratch.Small().ReinterpretCast<int32_t>();
+    FsaA3Dma::Load(info, work, 1);
+    const uint32_t unique = uint32_t(Pointer(info)[0]);
+    auto unionSlots = scratch.hash.ReinterpretCast<int32_t>();
+    auto unionMiss = scratch.hash[FsaA3CompactDirectory::Align32(unique * 4) / 4].ReinterpretCast<uint8_t>();
+    FsaA3Dma::Load(unionSlots, output.unionSlots + unionBase, unique);
+    FsaA3Dma::Load(unionMiss, reinterpret_cast<__gm__ const uint8_t *>(output.unionMiss) + unionBase, unique);
+    FsaA3Dma::Load(scratch.Map(), output.rowUnion + offset, geometry.topk);
+    FsaA3Dma::Load(scratch.Integers(), input.logical + offset, geometry.topk);
+    const auto slots = Pointer(unionSlots);
+    const auto misses = Pointer(unionMiss);
+    const auto map = Pointer(scratch.Map());
+    auto tokens = Pointer(scratch.Integers());
+    auto plan = Pointer(scratch.Plan());
+    uint32_t rowMissing = 0;
+    for (uint32_t column = 0; column < geometry.topk; ++column) {
+        const int32_t selected = map[column];
+        if (selected < 0) {
+            tokens[column] = -1;
+            plan[column] = 0;
+        } else {
+            const int32_t slot = slots[selected] + 1;
+            const bool miss = misses[selected] != 0;
+            plan[column] = int16_t(miss ? -slot : slot);
+            rowMissing += miss;
+        }
+    }
+    StoreClosedRowPlan(output, geometry, scratch, batch, row, uint32_t(input.owners[batch]), true);
+    Pointer(info)[0] = rowMissing;
+    FsaA3Dma::Store(work + (worker + 1) * kRowWorkStride, info, 1);
+}
+
+__aicore__ inline void PublishParallelRows(const Inputs &input, const Outputs &output,
+    const Geometry &geometry, uint32_t batch, Scratch scratch) {
+    const auto work = RowWork(output, geometry, batch);
+    auto info = scratch.Integers();
+    FsaA3Dma::Load(info, work, kRowWorkWords);
+    const auto values = Pointer(info);
+    const uint32_t unique = uint32_t(values[0]);
+    const uint32_t missing = uint32_t(values[1]);
+    uint32_t occurrenceMisses = 0;
+    for (uint32_t row = 0; row < FsaA3ParallelLookup::kQueryRows; ++row)
+        occurrenceMisses += uint32_t(values[(row + 1) * kRowWorkStride]);
+    FillStore(work, info, kRowWorkWords, kRowWorkWords, int32_t{0});
+    PublishClosedPlan(output, geometry, scratch, batch, uint32_t(input.ends[batch]), input.lengths[batch],
+        unique, missing, occurrenceMisses);
 }
 
 __aicore__ inline bool InvalidateMutable(const Inputs &input, const Outputs &output,

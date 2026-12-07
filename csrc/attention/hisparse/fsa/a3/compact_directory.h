@@ -19,8 +19,10 @@ __aicore__ inline uint32_t Align32(uint32_t bytes) {
 __aicore__ inline uint32_t LookupScratchWords(uint32_t width, uint32_t capacity,
     uint32_t directoryWidth) {
     const uint32_t base = 2 * width > directoryWidth ? 2 * width : directoryWidth;
+    const uint32_t cachedColumns = width > kColumns ? width : kColumns;
     const uint32_t probeOffset = Align32(capacity * 9) + kColumns * sizeof(int32_t) +
-        Align32((kColumns + 31) / 32 * sizeof(uint32_t)) + kQueryTile * (sizeof(int64_t) + sizeof(uint32_t));
+        Align32((cachedColumns + 31) / 32 * sizeof(uint32_t)) +
+        kQueryTile * (sizeof(int64_t) + sizeof(uint32_t));
     constexpr uint32_t limit = (192 - 64) * 1024 / sizeof(uint32_t);
     const uint32_t wide = (probeOffset + FsaA3AdaptiveProbe::kStorageBytes<kQueryTile>) / sizeof(uint32_t);
     const uint32_t narrow = (probeOffset +
@@ -79,7 +81,8 @@ __aicore__ inline bool Compress(LocalTensor<int16_t> destination,
 template<class Inputs, class Geometry, class Scratch>
 __aicore__ inline int32_t Lookup(const Inputs &input, const Geometry &geometry,
     uint32_t owner, uint32_t count, __gm__ const int64_t *keySource, Scratch scratch,
-    bool unionKeysValidated = false) {
+    bool unionKeysValidated = false, __gm__ int32_t *slotOutput = nullptr) {
+    const bool tiled = count > kColumns;
     const uint32_t hashWords = LookupScratchWords(geometry.width, geometry.capacity, geometry.directoryWidth);
     const uint32_t eligibleOffset = geometry.capacity * 8;
     const uint32_t slotsOffset = Align32(eligibleOffset + geometry.capacity);
@@ -90,7 +93,7 @@ __aicore__ inline int32_t Lookup(const Inputs &input, const Geometry &geometry,
     const uint32_t valuesOffset = sourceOffset + kDirectoryTile * 4;
     const uint32_t resultOffset = valuesOffset + kDirectoryTile * 4;
     const uint32_t temporaryOffset = resultOffset + 64;
-    if (count == 0 || count > kColumns || geometry.capacity == 0 ||
+    if (count == 0 || count > geometry.width || (tiled && slotOutput == nullptr) || geometry.capacity == 0 ||
         geometry.capacity >= 32768 || geometry.capacity % 128 != 0 ||
         uint64_t(geometry.directoryWidth) * 2 > 64 * 1024 ||
         uint64_t(temporaryOffset) + 1024 > uint64_t(hashWords) * 4 ||
@@ -137,6 +140,7 @@ __aicore__ inline int32_t Lookup(const Inputs &input, const Geometry &geometry,
     const bool narrowProbe = uint64_t(probeOffset) + FsaA3AdaptiveProbe::kStorageBytes<narrowQueries> <= uint64_t(hashWords) * 4;
     for (uint32_t offset = 0; valid && offset < count; offset += kQueryTile) {
         const uint32_t size = count - offset < kQueryTile ? count - offset : kQueryTile;
+        const uint32_t slotOffset = tiled ? 0 : offset;
         FsaA3Dma::Load(queries, keySource + offset, size);
         FsaA3CompactHash::Compute(source.template ReinterpretCast<uint32_t>(), queries,
             source[kQueryTile].template ReinterpretCast<uint32_t>(),
@@ -144,46 +148,50 @@ __aicore__ inline int32_t Lookup(const Inputs &input, const Geometry &geometry,
             values[kQueryTile].template ReinterpretCast<uint16_t>(), size, geometry.hostTokens);
         if (wideProbe && size > narrowQueries) {
             valid = FsaA3AdaptiveProbe::Run<kQueryTile>(directory, identities, eligible, queries,
-                source.template ReinterpretCast<uint32_t>(), slots[offset],
+                source.template ReinterpretCast<uint32_t>(), slots[slotOffset],
                 probeWorkspace, cacheable, offset, size,
                 geometry.capacity, geometry.directoryWidth, geometry.hostTokens, unionKeysValidated);
-            continue;
-        }
-        if (narrowProbe) {
+        } else if (narrowProbe) {
             for (uint32_t begin = 0; valid && begin < size; begin += narrowQueries) {
                 const uint32_t active = size - begin < narrowQueries ? size - begin : narrowQueries;
                 valid = FsaA3AdaptiveProbe::Run<narrowQueries>(directory, identities, eligible, queries[begin],
-                    source[begin].template ReinterpretCast<uint32_t>(), slots[offset + begin],
+                    source[begin].template ReinterpretCast<uint32_t>(), slots[slotOffset + begin],
                     probeWorkspace, cacheable, offset + begin, active,
                     geometry.capacity, geometry.directoryWidth, geometry.hostTokens, unionKeysValidated);
             }
-            continue;
-        }
-        const auto keys = reinterpret_cast<__ubuf__ const int64_t *>(queries.GetPhyAddr());
-        const auto hashes = reinterpret_cast<__ubuf__ const uint32_t *>(source.GetPhyAddr());
-        for (uint32_t index = 0; valid && index < size; ++index) {
-            const uint32_t column = offset + index;
-            if (!(cacheable[column / 32] & (1U << (column % 32)))) continue;
-            const int64_t key = keys[index];
-            if (key < 0 || key >= geometry.hostTokens) { valid = false; break; }
-            const uint32_t start = hashes[index];
-            bool terminated = false;
-            int32_t selected = int32_t(geometry.capacity);
-            for (uint32_t probe = 0; probe < limit; ++probe) {
-                const int32_t slot = localDirectory[(start + probe) & (geometry.directoryWidth - 1)];
-                if (slot == ResidentDirectory::kEmpty) { terminated = true; break; }
-                if (slot == ResidentDirectory::kTombstone) continue;
-                if (identity[slot] < 0) { valid = false; break; }
-                if (identity[slot] == key && flags[slot] && slot < selected) selected = slot;
+        } else {
+            const auto keys = reinterpret_cast<__ubuf__ const int64_t *>(queries.GetPhyAddr());
+            const auto hashes = reinterpret_cast<__ubuf__ const uint32_t *>(source.GetPhyAddr());
+            for (uint32_t index = 0; valid && index < size; ++index) {
+                const uint32_t column = offset + index;
+                if (!(cacheable[column / 32] & (1U << (column % 32)))) {
+                    output[slotOffset + index] = geometry.capacity;
+                    continue;
+                }
+                const int64_t key = keys[index];
+                if (key < 0 || key >= geometry.hostTokens) { valid = false; break; }
+                const uint32_t start = hashes[index];
+                bool terminated = false;
+                int32_t selected = int32_t(geometry.capacity);
+                for (uint32_t probe = 0; probe < limit; ++probe) {
+                    const int32_t slot = localDirectory[(start + probe) & (geometry.directoryWidth - 1)];
+                    if (slot == ResidentDirectory::kEmpty) { terminated = true; break; }
+                    if (slot == ResidentDirectory::kTombstone) continue;
+                    if (identity[slot] < 0) { valid = false; break; }
+                    if (identity[slot] == key && flags[slot] && slot < selected) selected = slot;
+                }
+                valid &= terminated;
+                output[slotOffset + index] = selected;
             }
-            valid &= terminated;
-            output[column] = selected;
         }
+        if (valid && tiled) FsaA3Dma::Store(slotOutput + offset, slots, size);
     }
     Move(scratch.Cacheable().template ReinterpretCast<uint8_t>(), cached, cacheBytes);
-    FsaA3Dma::Load(scratch.Keys(), keySource, count);
     if (!valid) return -1;
-    Move(scratch.Integers().template ReinterpretCast<uint8_t>(), storage[slotsOffset], kColumns * 4);
+    if (!tiled) {
+        FsaA3Dma::Load(scratch.Keys(), keySource, count);
+        Move(scratch.Integers().template ReinterpretCast<uint8_t>(), storage[slotsOffset], kColumns * 4);
+    }
     return 1;
 }
 

@@ -199,15 +199,27 @@ __aicore__ inline void Prepare(
             cleared = true;
         }
     }
-    for (uint32_t i = lane; !fastPlan && i < H; i += 1U) hash[i] = INT32_MAX;
-    for (uint32_t i = lane; !fastPlan && i < C; i += 1U) protect[i] = 1;
-    for (uint32_t i = lane; !fastPlan && i < initializeUnion; i += 1U) {
-        uint32_t u = b * W + i;
-        unionKeys[u] = -1; unionSlots[u] = C; unionOwners[u] = -1;
-        unionMiss[u] = false; unionCache[u] = false; ready[u] = 0;
+    bool clearedEmptyUnion = false;
+    if constexpr (Transfer::kEnabled && !exportRows) {
+        if (transfer != nullptr && builtinMetadata && !invalid && owner == 0 && begin == end) {
+            const uint64_t offset = uint64_t(b) * W;
+            transfer->ClearEmptyUnion(unionKeys + offset, unionSlots + offset, unionOwners + offset,
+                unionMiss + offset, unionCache + offset, ready + offset, W);
+            transfer->ClearPaddingRows(rowSlots, rowUnion, safe, membership, clearBegin, clearEnd, K);
+            clearedEmptyUnion = true;
+        }
+    }
+    if (!fastPlan && !clearedEmptyUnion) {
+        for (uint32_t index = 0; index < H; ++index) hash[index] = INT32_MAX;
+        for (uint32_t slot = 0; slot < C; ++slot) protect[slot] = 1;
+        for (uint32_t index = 0; index < initializeUnion; ++index) {
+            const uint64_t offset = uint64_t(b) * W + index;
+            unionKeys[offset] = -1; unionSlots[offset] = C; unionOwners[offset] = -1;
+            unionMiss[offset] = false; unionCache[offset] = false; ready[offset] = 0;
+        }
     }
     uint32_t initializeBegin = active && (inputFlags & 4U) == 0 ? end : clearBegin;
-    for (uint32_t p = lane; p < (clearEnd - initializeBegin) * K; p += 1U) {
+    for (uint32_t p = lane; !clearedEmptyUnion && p < (clearEnd - initializeBegin) * K; p += 1U) {
         uint32_t pos = initializeBegin * K + p;
         rowSlots[pos] = -1;
         if constexpr (exportRows) {
@@ -345,7 +357,7 @@ __aicore__ inline void Prepare(
     }
     FsaA3Control::Fence();
     if (topologyEnabled && lane == 0) header[b * 9] = 0;
-    if (topologyEnabled && !topologyHit) for (uint32_t bucket = lane; bucket < H; bucket += 1U)
+    if (topologyEnabled && !topologyHit && !clearedEmptyUnion) for (uint32_t bucket = lane; bucket < H; bucket += 1U)
         hash[bucket] = INT32_MAX;
     if (topologyHit) {
         for (uint32_t unionIndex = lane; unionIndex < count; unionIndex += 1U) {
@@ -472,7 +484,8 @@ __aicore__ inline void Prepare(
     for (uint32_t unionIndex = lane; unionIndex < count; unionIndex += 1U)
         unionCache[b * W + unionIndex] = protect[unionIndex] != 0;
     FsaA3Control::Fence();
-    for (uint32_t slot = lane; slot < C; slot += 1U) protect[slot] = 1;
+    if (!clearedEmptyUnion)
+        for (uint32_t slot = lane; slot < C; slot += 1U) protect[slot] = 1;
     if (topologyEnabled && active) {
         if (!topologyHit) {
             for (uint32_t occurrence = lane; occurrence < total; occurrence += 1U) {
@@ -619,7 +632,7 @@ __aicore__ inline void Prepare(
         }
     }
     FsaA3Control::Fence(); FsaA3Control::Fence();
-    for (uint32_t u = lane; u < initializeUnion; u += 1U) {
+    for (uint32_t u = lane; !clearedEmptyUnion && u < initializeUnion; u += 1U) {
         uint32_t ix = b * W + u;
         if (u < count) {
             if (unionMiss[ix]) unionSlots[ix] = victims[b * C + ready[ix] - 1];
